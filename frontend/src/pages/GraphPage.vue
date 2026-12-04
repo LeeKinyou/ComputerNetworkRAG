@@ -91,7 +91,7 @@ const masteryTone: Record<string, string> = {
 
 const difficultyLabel: Record<string, string> = { easy: '基础', medium: '进阶', hard: '挑战' }
 
-/** 与 GraphCanvas 的章节描边色保持一致，让六列图谱能和图例对上。 */
+/** 与 GraphCanvas 的章节标记色保持一致，让六列图谱的列标题和图例对得上。 */
 const CHAPTER_TONES = ['#5B7BD5', '#4C9AA8', '#7C6BC4', '#C08A4E', '#5F9E78', '#B06A72']
 
 const related = computed(() => {
@@ -268,7 +268,7 @@ watch(currentKey, () => {
       </div>
     </div>
 
-    <div class="mt-4 flex flex-wrap items-center gap-2">
+    <div class="mt-4 flex flex-wrap items-center gap-x-2 gap-y-2">
       <span class="flex items-center gap-1.5 rounded-full border border-line bg-surface px-2.5 py-1 text-[10.5px] text-subink">
         <span class="h-2 w-2 rounded-full bg-[#7FC49A]" />
         已掌握 {{ counts.mastered }}
@@ -284,52 +284,62 @@ watch(currentKey, () => {
         <span class="h-2 w-2 rounded-full bg-[#9AA6BE]" />
         未学 {{ counts.new }}
       </span>
+
+      <span class="mx-0.5 hidden h-3.5 w-px bg-line sm:block" />
+
+      <span class="hidden text-[10px] text-muted sm:inline">章节</span>
+      <span
+        v-for="(chapter, index) in chapters"
+        :key="chapter.id"
+        class="hidden items-center gap-1.5 text-[10px] text-muted sm:flex"
+      >
+        <span
+          class="h-1.5 w-1.5 rounded-full"
+          :style="{ backgroundColor: CHAPTER_TONES[index % CHAPTER_TONES.length] }"
+        />
+        {{ chapter.title }}
+      </span>
+      <span v-if="chapters.length" class="text-[10px] text-muted sm:hidden">
+        共 {{ chapters.length }} 个章节 · 左右滑动看图
+      </span>
+
       <span class="ml-auto text-[10px] text-muted">
         {{ nodes.length }} 个知识点 · {{ links.length }} 条关系
       </span>
     </div>
 
-    <div v-if="chapters.length" class="mt-2.5 flex flex-wrap gap-x-3 gap-y-1.5">
-      <span
-        v-for="(chapter, index) in chapters"
-        :key="chapter.id"
-        class="flex items-center gap-1.5 text-[10px] text-muted"
-      >
-        <span
-          class="h-2 w-2 rounded-full border"
-          :style="{ borderColor: CHAPTER_TONES[index % CHAPTER_TONES.length], backgroundColor: `${CHAPTER_TONES[index % CHAPTER_TONES.length]}26` }"
-        />
-        {{ chapter.title }}
-      </span>
-    </div>
-
     <div class="mt-4 grid grid-cols-[minmax(0,1fr)] gap-4 xl:grid-cols-[minmax(0,1fr)_340px]">
       <section class="surface relative overflow-hidden">
-        <div class="h-[420px] w-full sm:h-[500px] xl:h-[600px]">
-          <GraphCanvas
-            :nodes="nodes"
-            :links="links"
-            :categories="categories"
-            :mastery="masteryMapReal"
-            :selected-id="selectedId"
-            @select="selectedId = $event"
-          />
+        <div
+          class="pointer-events-none absolute inset-0 bg-[radial-gradient(90%_55%_at_50%_0%,rgba(92,134,230,0.055),transparent_70%)]"
+        />
+        <div class="relative h-[420px] w-full overflow-x-auto sm:h-[500px] xl:h-[600px]">
+          <div class="h-full w-full min-w-[600px] sm:min-w-0">
+            <GraphCanvas
+              :nodes="nodes"
+              :links="links"
+              :categories="categories"
+              :mastery="masteryMapReal"
+              :selected-id="selectedId"
+              @select="selectedId = $event"
+            />
+          </div>
         </div>
 
         <div
           class="pointer-events-none absolute bottom-3 left-3 flex max-w-[calc(100%-1.5rem)] flex-wrap items-center gap-2.5 rounded-full border border-line bg-surface/85 px-3 py-1.5 text-[9.5px] text-muted shadow-[0_8px_24px_-16px_rgba(16,24,40,0.22)] backdrop-blur-xl sm:bottom-4 sm:left-4 sm:gap-3 sm:px-3.5 sm:text-[10px]"
         >
           <span class="flex items-center gap-1.5">
-            <span class="relative h-[2px] w-5 rounded-full bg-[#3A6BE0]">
-              <span class="absolute -right-1 -top-[3px] h-0 w-0 border-y-[4px] border-l-[5px] border-y-transparent border-l-[#3A6BE0]" />
+            <span class="relative h-[2px] w-5 rounded-full bg-[#5C86E6]">
+              <span class="absolute -right-1 -top-[3px] h-0 w-0 border-y-[4px] border-l-[5px] border-y-transparent border-l-[#5C86E6]" />
             </span>
             先修
           </span>
           <span class="flex items-center gap-1.5">
-            <span class="h-px w-5 border-t-[1.5px] border-dashed border-[#9AA2B1]" />包含
+            <span class="h-px w-5 border-t-[1.5px] border-dashed border-[#C3CAD8]" />包含
           </span>
           <span class="flex items-center gap-1.5">
-            <span class="h-px w-5 border-t border-dotted border-[#C2C8D4]" />关联
+            <span class="h-px w-5 border-t border-[#C9D0DD]" />关联
           </span>
         </div>
       </section>
