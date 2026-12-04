@@ -91,7 +91,7 @@ const masteryTone: Record<string, string> = {
 
 const difficultyLabel: Record<string, string> = { easy: '基础', medium: '进阶', hard: '挑战' }
 
-/** 与 GraphCanvas 的章节标记色保持一致，让六列图谱的列标题和图例对得上。 */
+/** 与 GraphCanvas 的章节填充色保持一致，图例里的色点就是节点底色。 */
 const CHAPTER_TONES = ['#5B7BD5', '#4C9AA8', '#7C6BC4', '#C08A4E', '#5F9E78', '#B06A72']
 
 const related = computed(() => {
@@ -269,25 +269,26 @@ watch(currentKey, () => {
     </div>
 
     <div class="mt-4 flex flex-wrap items-center gap-x-2 gap-y-2">
+      <span class="hidden text-[10px] text-muted sm:inline">描边</span>
       <span class="flex items-center gap-1.5 rounded-full border border-line bg-surface px-2.5 py-1 text-[10.5px] text-subink">
-        <span class="h-2 w-2 rounded-full bg-[#7FC49A]" />
+        <span class="h-2.5 w-2.5 rounded-full border-2 border-[#1E7A55]" />
         已掌握 {{ counts.mastered }}
       </span>
       <button
         class="flex items-center gap-1.5 rounded-full border border-line bg-surface px-2.5 py-1 text-[10.5px] text-subink transition-colors hover:border-warn/40"
         @click="focusWeak"
       >
-        <span class="h-2 w-2 rounded-full bg-[#DEA25C]" />
+        <span class="h-2.5 w-2.5 rounded-full border-2 border-[#E2622B]" />
         薄弱 {{ counts.weak }}
       </button>
       <span class="flex items-center gap-1.5 rounded-full border border-line bg-surface px-2.5 py-1 text-[10.5px] text-subink">
-        <span class="h-2 w-2 rounded-full bg-[#9AA6BE]" />
+        <span class="h-2.5 w-2.5 rounded-full border-2 border-[#B9C3D4]" />
         未学 {{ counts.new }}
       </span>
 
       <span class="mx-0.5 hidden h-3.5 w-px bg-line sm:block" />
 
-      <span class="hidden text-[10px] text-muted sm:inline">章节</span>
+      <span class="hidden text-[10px] text-muted sm:inline">填充</span>
       <span
         v-for="(chapter, index) in chapters"
         :key="chapter.id"
@@ -300,7 +301,7 @@ watch(currentKey, () => {
         {{ chapter.title }}
       </span>
       <span v-if="chapters.length" class="text-[10px] text-muted sm:hidden">
-        共 {{ chapters.length }} 个章节 · 左右滑动看图
+        共 {{ chapters.length }} 个章节 · 点节点看详情
       </span>
 
       <span class="ml-auto text-[10px] text-muted">
@@ -313,8 +314,8 @@ watch(currentKey, () => {
         <div
           class="pointer-events-none absolute inset-0 bg-[radial-gradient(90%_55%_at_50%_0%,rgba(92,134,230,0.055),transparent_70%)]"
         />
-        <div class="relative h-[420px] w-full overflow-x-auto sm:h-[500px] xl:h-[600px]">
-          <div class="h-full w-full min-w-[600px] sm:min-w-0">
+        <div class="relative h-[420px] w-full sm:h-[500px] xl:h-[600px]">
+          <div class="h-full w-full">
             <GraphCanvas
               :nodes="nodes"
               :links="links"

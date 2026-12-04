@@ -30,27 +30,18 @@ const size = ref({ w: 0, h: 0 })
 
 const { isDark } = useTheme()
 
-const masteryPalette: Record<Mastery, string> = {
-  mastered: '#5DB98A',
-  weak: '#E09A4C',
-  new: '#8894AC',
-}
+/** 画布四周留白比例：外面这一圈留给标签和缩放操作。 */
+const MARGIN = 0.09
 
-/** 深色底上同样的颜色会显得发白，换成更深一档的同类色。 */
-const masteryPaletteDark: Record<Mastery, string> = {
-  mastered: '#4E9A78',
-  weak: '#BF7F3A',
-  new: '#6F7C96',
-}
-
-/** ECharts 的 graph 会把节点坐标的包围盒等比缩放到画布 80% 的内缩区（实测 6.x）。
- *  横向按同样 80% 铺满，就能保证 1 个坐标单位 = 1 个像素，HTML 图层的章节标题才能和节点列严格对齐。 */
-const HSPAN = 0.8
-/** 节点区竖向只占 72%，剩下的留白正好放章节标题与图例，最高的一列也不会顶到标题。 */
-const VSPAN = 0.72
-
-/** 章节色仅用于图例与标题左侧的标记点，不再和掌握度混在同一个圆上。 */
+/** 章节色做节点填充：同一章的节点成簇也就同色，一眼能看出六个知识块。 */
 const CHAPTER_TONES = ['#5B7BD5', '#4C9AA8', '#7C6BC4', '#C08A4E', '#5F9E78', '#B06A72']
+
+/** 掌握度只做描边，不再和章节抢填充色；两个颜色都比章节色更深更艳，任何底色上都分得清。 */
+const MASTERY_RING: Record<Mastery, string> = {
+  mastered: '#1E7A55',
+  weak: '#E2622B',
+  new: '',
+}
 
 const theme = computed(() =>
   isDark.value || props.forceDark
@@ -60,12 +51,9 @@ const theme = computed(() =>
         tooltipText: '#f2f3f5',
         tooltipDim: '#9aa1ad',
         label: '#d5d9e0',
-        labelDim: 'rgba(213,217,224,0.55)',
         halo: '#14161b',
-        nodeBorder: '#0f1115',
-        nodeShadow: 'rgba(0,0,0,0.5)',
         accent: '#7BA2FF',
-        edges: { prerequisite: '#6E9BFF', contains: '#4A505C', related: '#3D434E' },
+        edges: { prerequisite: '#5C7FC8', contains: '#4A505C', related: '#3D434E' },
       }
     : {
         tooltipBg: 'rgba(255,255,255,0.97)',
@@ -73,12 +61,9 @@ const theme = computed(() =>
         tooltipText: '#111318',
         tooltipDim: '#7b828f',
         label: '#333845',
-        labelDim: 'rgba(51,56,69,0.55)',
         halo: '#ffffff',
-        nodeBorder: '#ffffff',
-        nodeShadow: 'rgba(16,24,40,0.12)',
         accent: '#2F6BFF',
-        edges: { prerequisite: '#6C93E8', contains: '#AEB8C9', related: '#C2C9D6' },
+        edges: { prerequisite: '#8BA6E4', contains: '#B4BDCC', related: '#C4CBD8' },
       },
 )
 
@@ -96,62 +81,6 @@ const focus = computed(() => {
 
 const laneCount = computed(() => Math.max(1, props.categories.length))
 
-/** 章节列标题：位置按同一套跨度算，正好落在每列节点的正上方。 */
-const laneHeaders = computed(() => {
-  const n = laneCount.value
-  return Array.from({ length: n }, (_, i) => {
-    const left = (0.5 - HSPAN / 2 + (HSPAN * i) / (n - 1 || 1)) * 100
-    const width = ((HSPAN / (n - 1 || 1)) * 100) || HSPAN * 100
-    return {
-      key: i,
-      index: String(i + 1).padStart(2, '0'),
-      title: props.categories[i]?.name ?? '',
-      tone: CHAPTER_TONES[i % CHAPTER_TONES.length],
-      style: { left: `${left}%`, width: `${width}%` },
-    }
-  })
-})
-
-interface Layout {
-  positions: Record<string, [number, number]>
-  gap: number
-  /** 节点半径随间距收缩，保证小屏上也不会互相压住。 */
-  sizeScale: number
-  laneSpan: number
-}
-
-/** 章节列布局：每章一列，列内按度数从中间向两端交错排开，
- *  主干概念落在列的中线，跨列的关系线自然收束在画面中部，不会横穿整张图。 */
-function computeLayout(): Layout {
-  const n = laneCount.value
-  const w = size.value.w || 900
-  const h = size.value.h || 560
-  const groups: GraphNode[][] = Array.from({ length: n }, () => [])
-  for (const node of props.nodes) {
-    const key = Math.min(n - 1, Math.max(0, Number(node.category) || 0))
-    groups[key].push(node)
-  }
-  for (const group of groups) group.sort((a, b) => (b.value ?? 0) - (a.value ?? 0))
-
-  const maxSpan = Math.max(2, ...groups.map((group) => 2 * Math.ceil((group.length - 1) / 2)))
-  // 纵向排满节点区；奇数列再下移小半行，相邻列的标签就不会在同一高度撞在一起
-  const stagger = 0.5
-  const gap = Math.min(64, (h * VSPAN) / (maxSpan + stagger))
-
-  const positions: Record<string, [number, number]> = {}
-  const laneSpan = n === 1 ? 0 : (w * HSPAN) / (n - 1)
-  groups.forEach((group, column) => {
-    const x = n === 1 ? 0 : (-w * HSPAN) / 2 + column * laneSpan
-    const dy = column % 2 === 1 ? gap * stagger : 0
-    group.forEach((node, index) => {
-      const slot = index % 2 === 0 ? index / 2 : -(index + 1) / 2
-      positions[node.id] = [x, slot * gap + dy]
-    })
-  })
-
-  return { positions, gap, sizeScale: Math.min(1, Math.max(0.62, gap / 46)), laneSpan }
-}
-
 function mixColor(hex: string, target: string, amount: number) {
   const parse = (value: string) => {
     const raw = value.replace('#', '')
@@ -163,80 +92,297 @@ function mixColor(hex: string, target: string, amount: number) {
   return `rgb(${channel(0)},${channel(1)},${channel(2)})`
 }
 
-function tint(hex: string, amount: number) {
-  return mixColor(hex, '#ffffff', amount)
-}
-
-function shade(hex: string, amount: number) {
-  return mixColor(hex, '#0e1014', amount)
-}
+const tint = (hex: string, amount: number) => mixColor(hex, '#ffffff', amount)
+const shade = (hex: string, amount: number) => mixColor(hex, '#0d1016', amount)
 
 function escapeHtml(text: string) {
   return text.replace(/[&<>"]/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[ch] as string)
 }
 
+function measure(text: string, fontSize: number) {
+  let width = 0
+  for (const ch of text) width += /[\u3000-\u9fff\uff00-\uffef]/.test(ch) ? fontSize : fontSize * 0.56
+  return width
+}
+
 /** 按可用像素裁断标签：中文算一个字宽，西文算半个，超出就用省略号收尾。 */
 function clipLabel(text: string, maxPx: number, fontSize: number) {
+  if (measure(text, fontSize) <= maxPx) return text
   let used = 0
   let out = ''
   for (const ch of text) {
-    const width = /[\u3000-\u9fff\uff00-\uffef]/.test(ch) ? fontSize : fontSize * 0.56
-    if (used + width > maxPx - fontSize * 0.5) break
+    const width = measure(ch, fontSize)
+    if (used + width > maxPx - fontSize * 0.6) break
     used += width
     out += ch
   }
-  return out.length < text.length ? `${out}…` : text
+  return `${out}…`
+}
+
+type LabelPos = 'right' | 'left' | 'top' | 'bottom'
+
+interface LabelPlacement {
+  show: boolean
+  pos: LabelPos
+}
+
+interface Layout {
+  positions: Record<string, [number, number]>
+  radius: Record<string, number>
+  labels: Record<string, LabelPlacement>
+}
+
+/** 力导向网状布局：同一章的节点互相靠拢、不同章互相排斥，最后收敛成六团彼此相连的岛。
+ *  纯函数、无随机数，同一个数据每次算出来的图形完全一致，截图和演示都不会跳。 */
+function computeLayout(fontSize: number, labelCap: number, labelOrder: string[]): Layout {
+  const nodes = props.nodes
+  if (!nodes.length) return { positions: {}, radius: {}, labels: {} }
+
+  const w = Math.max(320, size.value.w || 900)
+  const h = Math.max(260, size.value.h || 600)
+  const n = nodes.length
+  const chapters = laneCount.value
+  const columnOf = (node: GraphNode) => Math.min(chapters - 1, Math.max(0, Number(node.category) || 0))
+  const degreeOf = (node: GraphNode) => Math.max(2, node.value ?? 2)
+  const sizeScale = Math.min(1.06, Math.max(0.7, Math.min(w, h) / 620))
+
+  const radius: Record<string, number> = {}
+  const index = new Map<string, number>()
+  nodes.forEach((node, i) => {
+    radius[node.id] = (7.4 + Math.pow(degreeOf(node), 0.62) * 3.1) * sizeScale
+    index.set(node.id, i)
+  })
+
+  const boxW = w * (1 - 2 * MARGIN)
+  const boxH = h * (1 - 2 * MARGIN)
+  const ideal = Math.sqrt((boxW * boxH) / n) * 0.66
+
+  // 六个章节中心按两行三列铺开（再加一点固定偏移，避免看起来像表格），
+  // 比环形排布更填满画布，中间不会留一个大空洞
+  const cols = Math.min(3, chapters)
+  const rows = Math.ceil(chapters / cols)
+  const centers = Array.from({ length: chapters }, (_, c) => {
+    const col = c % cols
+    const row = Math.floor(c / cols)
+    const jitter = (((c * 37) % 7) / 7 - 0.5) * 1.2
+    return {
+      x: w / 2 + (col - (cols - 1) / 2) * boxW * 0.19 + jitter * 12,
+      y: h / 2 + (row - (rows - 1) / 2) * boxH * 0.34 + jitter * 10,
+    }
+  })
+
+  const xs = new Float64Array(n)
+  const ys = new Float64Array(n)
+  const lanes: number[][] = Array.from({ length: chapters }, () => [])
+  nodes.forEach((node, i) => lanes[columnOf(node)].push(i))
+  lanes.forEach((list, c) => {
+    list.forEach((i, j) => {
+      const angle = j * 2.3999632
+      const spread = radius[nodes[i].id] + Math.sqrt(j) * ideal * 0.4
+      xs[i] = centers[c].x + Math.cos(angle) * spread
+      ys[i] = centers[c].y + Math.sin(angle) * spread
+    })
+  })
+
+  const edges: { s: number; t: number; kind: GraphLink['kind'] }[] = []
+  for (const link of props.links) {
+    const s = index.get(link.source)
+    const t = index.get(link.target)
+    if (s === undefined || t === undefined) continue
+    edges.push({ s, t, kind: link.kind ?? 'related' })
+  }
+
+  const dispX = new Float64Array(n)
+  const dispY = new Float64Array(n)
+  const iterations = 360
+  for (let it = 0; it < iterations; it++) {
+    dispX.fill(0)
+    dispY.fill(0)
+    const temperature = Math.min(boxW, boxH) * 0.09 * (1 - it / iterations) + 0.6
+
+    // 节点互斥：节点越多、度数越大，整张网越松
+    for (let i = 0; i < n; i++) {
+      for (let j = i + 1; j < n; j++) {
+        let dx = xs[i] - xs[j]
+        let dy = ys[i] - ys[j]
+        let d2 = dx * dx + dy * dy
+        if (d2 < 0.25) {
+          dx = 0.6 + (i % 5) * 0.15
+          dy = 0.4 + (j % 3) * 0.1
+          d2 = dx * dx + dy * dy
+        }
+        const d = Math.sqrt(d2)
+        const force = (ideal * ideal) / d
+        const ux = (dx / d) * force
+        const uy = (dy / d) * force
+        dispX[i] += ux
+        dispY[i] += uy
+        dispX[j] -= ux
+        dispY[j] -= uy
+      }
+    }
+
+    // 关系引力：包含最强（拉成章团），先修次之（连成路径），关联最弱（只做牵引）
+    for (const link of edges) {
+      const dx = xs[link.s] - xs[link.t]
+      const dy = ys[link.s] - ys[link.t]
+      const d = Math.hypot(dx, dy) || 1
+      const weight = link.kind === 'contains' ? 1.3 : link.kind === 'prerequisite' ? 0.95 : 0.4
+      const target = link.kind === 'related' ? ideal * 1.3 : ideal * 0.85
+      const force = ((d - target) * 0.5 * weight) / d
+      dispX[link.s] -= dx * force
+      dispY[link.s] -= dy * force
+      dispX[link.t] += dx * force
+      dispY[link.t] += dy * force
+    }
+
+    // 章节向心力 + 软边界：既保证六团不散开，也不让任何节点飞出画布
+    const padX = w * 0.05
+    const padY = h * 0.05
+    for (let i = 0; i < n; i++) {
+      const center = centers[columnOf(nodes[i])]
+      dispX[i] += (center.x - xs[i]) * 0.3
+      dispY[i] += (center.y - ys[i]) * 0.3
+      // 整体向画布中心的轻微引力，把各团之间过大的空隙收住
+      dispX[i] += (w / 2 - xs[i]) * 0.03
+      dispY[i] += (h / 2 - ys[i]) * 0.03
+      if (xs[i] < padX) dispX[i] += (padX - xs[i]) * 0.9
+      if (xs[i] > w - padX) dispX[i] -= (xs[i] - (w - padX)) * 0.9
+      if (ys[i] < padY) dispY[i] += (padY - ys[i]) * 0.9
+      if (ys[i] > h - padY) dispY[i] -= (ys[i] - (h - padY)) * 0.9
+    }
+
+    for (let i = 0; i < n; i++) {
+      const length = Math.hypot(dispX[i], dispY[i]) || 1
+      const step = Math.min(length, temperature)
+      xs[i] += (dispX[i] / length) * step
+      ys[i] += (dispY[i] / length) * step
+    }
+  }
+
+  const fit = () => {
+    let minX = Infinity
+    let maxX = -Infinity
+    let minY = Infinity
+    let maxY = -Infinity
+    for (let i = 0; i < n; i++) {
+      minX = Math.min(minX, xs[i] - radius[nodes[i].id])
+      maxX = Math.max(maxX, xs[i] + radius[nodes[i].id])
+      minY = Math.min(minY, ys[i] - radius[nodes[i].id])
+      maxY = Math.max(maxY, ys[i] + radius[nodes[i].id])
+    }
+    const scale = Math.min(boxW / Math.max(1, maxX - minX), boxH / Math.max(1, maxY - minY))
+    const cx = (minX + maxX) / 2
+    const cy = (minY + maxY) / 2
+    for (let i = 0; i < n; i++) {
+      xs[i] = (xs[i] - cx) * scale
+      ys[i] = (ys[i] - cy) * scale
+    }
+  }
+
+  // 先归一化，再按真实半径推开重叠，最后再归一化一次，保证圆点之间始终留有缝
+  fit()
+  for (let pass = 0; pass < 28; pass++) {
+    for (let i = 0; i < n; i++) {
+      for (let j = i + 1; j < n; j++) {
+        let dx = xs[i] - xs[j]
+        let dy = ys[i] - ys[j]
+        let d = Math.hypot(dx, dy)
+        const min = radius[nodes[i].id] + radius[nodes[j].id] + 9
+        if (d >= min) continue
+        if (d < 0.01) {
+          dx = 0.6
+          dy = 0.4
+          d = 0.72
+        }
+        const push = (min - d) / 2 + 0.2
+        xs[i] += (dx / d) * push
+        ys[i] += (dy / d) * push
+        xs[j] -= (dx / d) * push
+        ys[j] -= (dy / d) * push
+      }
+    }
+  }
+  fit()
+
+  // 标签自己排位：右→左→上→下依次试，压到别的字或别的圆点就换一边，四处都放不下就先不显示。
+  // 必须自己算，ECharts 的 hideOverlap 只比较标签框，管不住标签压在圆点上的情况。
+  const labels: Record<string, LabelPlacement> = {}
+  const placed: { x0: number; y0: number; x1: number; y1: number }[] = []
+  const lineH = fontSize * 1.32
+  const overlapsLabel = (rect: { x0: number; y0: number; x1: number; y1: number }) =>
+    placed.some((other) => !(rect.x1 < other.x0 || rect.x0 > other.x1 || rect.y1 < other.y0 || rect.y0 > other.y1))
+  const overlapsNode = (rect: { x0: number; y0: number; x1: number; y1: number }) =>
+    nodes.some((node, i) => {
+      const cx = Math.min(Math.max(xs[i] + w / 2, rect.x0), rect.x1)
+      const cy = Math.min(Math.max(ys[i] + h / 2, rect.y0), rect.y1)
+      return Math.hypot(xs[i] + w / 2 - cx, ys[i] + h / 2 - cy) < radius[node.id] + 2.5
+    })
+
+  for (const id of labelOrder) {
+    const i = index.get(id)
+    if (i === undefined) continue
+    const ax = xs[i] + w / 2
+    const ay = ys[i] + h / 2
+    const r = radius[id]
+    const width = Math.min(measure(nodes[i].name, fontSize), labelCap)
+    const candidates: { pos: LabelPos; x0: number; y0: number }[] = [
+      { pos: 'right', x0: ax + r + 5, y0: ay - lineH / 2 },
+      { pos: 'left', x0: ax - r - 5 - width, y0: ay - lineH / 2 },
+      { pos: 'top', x0: ax - width / 2, y0: ay - r - 5 - lineH },
+      { pos: 'bottom', x0: ax - width / 2, y0: ay + r + 5 },
+    ]
+    let done = false
+    for (const cand of candidates) {
+      const rect = { x0: cand.x0, y0: cand.y0, x1: cand.x0 + width, y1: cand.y0 + lineH }
+      if (rect.x0 < 3 || rect.x1 > w - 3 || rect.y0 < 3 || rect.y1 > h - 3) continue
+      if (overlapsLabel(rect) || overlapsNode(rect)) continue
+      placed.push(rect)
+      labels[id] = { show: true, pos: cand.pos }
+      done = true
+      break
+    }
+    if (!done) {
+      const force = id === props.selectedId
+      labels[id] = { show: force, pos: 'right' }
+      if (force) placed.push({ x0: ax + r + 5, y0: ay - lineH / 2, x1: ax + r + 5 + width, y1: ay + lineH / 2 })
+    }
+  }
+
+  const positions: Record<string, [number, number]> = {}
+  nodes.forEach((node, i) => {
+    positions[node.id] = [xs[i], ys[i]]
+  })
+  return { positions, radius, labels }
 }
 
 function buildOption() {
   const t = theme.value
-  const layout = computeLayout()
+  const dark = isDark.value || Boolean(props.forceDark)
   const compact = (size.value.w || 900) < 620
+  const fontSize = compact ? 9.5 : 10.5
+  const labelCap = compact ? 84 : 100
 
-  // 每章给度数最高的两三个概念挂常驻标签，其余靠悬停与右栏，避免五十多个名字糊成一团
-  const labelled = new Set<string>()
-  /** 每章的主概念：它的圆最大，标签要再收窄一点才不会压到隔壁列的主概念。 */
-  const hubIds = new Set<string>()
+  // 每章度数最高的几个概念挂常驻标签，其余靠悬停与右栏；顺序决定抢位置的优先级
+  const labelled: GraphNode[] = []
   const perLane: Record<number, GraphNode[]> = {}
   for (const node of props.nodes) {
     const key = Math.min(laneCount.value - 1, Math.max(0, Number(node.category) || 0))
     ;(perLane[key] ??= []).push(node)
   }
-  const maxLabels = compact ? 2 : 3
   for (const list of Object.values(perLane)) {
-    const ranked = [...list].sort((a, b) => (b.value ?? 0) - (a.value ?? 0))
-    if (ranked[0]) hubIds.add(ranked[0].id)
-    for (const node of ranked.slice(0, maxLabels)) labelled.add(node.id)
+    labelled.push(...[...list].sort((a, b) => (b.value ?? 0) - (a.value ?? 0)).slice(0, compact ? 2 : 4))
   }
-  if (props.selectedId) labelled.add(props.selectedId)
+  const labelOrder = labelled
+    .sort((a, b) => (b.value ?? 0) - (a.value ?? 0))
+    .map((node) => node.id)
+  if (props.selectedId) labelOrder.unshift(props.selectedId)
 
-  const degreeOf = (node: GraphNode) => Math.max(2, node.value ?? 2)
-  const dark = isDark.value || Boolean(props.forceDark)
-  const palette = dark ? masteryPaletteDark : masteryPalette
-  const columnOf = (node: GraphNode) => Math.min(laneCount.value - 1, Math.max(0, Number(node.category) || 0))
-  const radiusOf = (node: GraphNode) =>
-    (5 + Math.pow(degreeOf(node), 0.68) * 4.4 + (node.id === props.selectedId ? 2 : 0)) * layout.sizeScale
-  /** 标签朝列缝里放：左半边向右、右半边向左，配合奇偶列错位，一列缝里两列文字也不会撞。 */
-  const sideOf = (column: number) => (column * 2 < laneCount.value ? 1 : -1)
-  const byColumn: Record<number, { y: number; radius: number }[]> = {}
-  for (const node of props.nodes) {
-    const position = layout.positions[node.id] ?? [0, 0]
-    ;(byColumn[columnOf(node)] ??= []).push({ y: position[1], radius: radiusOf(node) })
-  }
-  const fontSize = compact ? 9.5 : 10.5
-  /** 标签可用宽度：扣掉自己的半径、邻列同排节点的半径和一点呼吸位，避免文字爬到隔壁圆上。 */
-  const labelRoom = (node: GraphNode) => {
-    const [, y] = layout.positions[node.id] ?? [0, 0]
-    const neighbours = (byColumn[columnOf(node) + sideOf(columnOf(node))] ?? []).filter(
-      (item) => Math.abs(item.y - y) < layout.gap * 0.55,
-    )
-    const neighbourRadius = neighbours.length ? Math.max(...neighbours.map((item) => item.radius)) : 0
-    return layout.laneSpan - radiusOf(node) - neighbourRadius - 18
-  }
+  const layout = computeLayout(fontSize, labelCap, labelOrder)
 
   return {
     backgroundColor: 'transparent',
-    animationDuration: 320,
+    animationDuration: 420,
     animationEasing: 'cubicOut' as const,
     tooltip: {
       trigger: 'item',
@@ -264,70 +410,64 @@ function buildOption() {
       {
         type: 'graph',
         layout: 'none',
+        // 不做漫游：位置是算好的定图，拖动后一点节点就会跳回原位，演示时反而出戏
         roam: false,
         draggable: false,
         cursor: 'pointer',
         categories: props.categories,
         zoom: 1,
+        scaleLimit: { min: 0.7, max: 2.4 },
         data: props.nodes.map((node) => {
-          const [x, y] = layout.positions[node.id] ?? [0, 0]
+          const position = layout.positions[node.id] ?? [0, 0]
           const active = !focus.value || focus.value.has(node.id)
           const isSelected = node.id === props.selectedId
           const mastery = masteryOf(node.id)
-          const base = palette[mastery]
-          const degree = degreeOf(node)
-          const radius = radiusOf(node)
-          const column = columnOf(node)
-          const labelRight = sideOf(column) > 0
-          // 相邻两列的同类概念排在同一高度，标签再上下错开几个像素，文字就不会在列缝里叠住
-          const labelShift = column % 2 === 1 ? 5 : -5
-          const labelWidth = Math.min(layout.laneSpan * 0.95, Math.max(40, labelRoom(node)))
+          const tone = CHAPTER_TONES[Math.min(laneCount.value - 1, Math.max(0, Number(node.category) || 0)) % CHAPTER_TONES.length]
+          const ring = MASTERY_RING[mastery]
+          const radius = layout.radius[node.id] ?? 12
           return {
             id: node.id,
             name: node.name,
             value: node.value,
             category: node.category,
-            x,
-            y,
+            x: position[0],
+            y: position[1],
             symbolSize: radius * 2,
             itemStyle: {
               color: {
                 type: 'radial',
-                x: 0.4,
-                y: 0.32,
-                r: 0.8,
+                x: 0.38,
+                y: 0.3,
+                r: 0.82,
                 colorStops: dark
                   ? [
-                      { offset: 0, color: tint(base, 0.16) },
-                      { offset: 1, color: shade(base, 0.34) },
+                      { offset: 0, color: tint(tone, 0.1) },
+                      { offset: 1, color: shade(tone, 0.46) },
                     ]
                   : [
-                      { offset: 0, color: tint(base, mastery === 'new' ? 0.46 : 0.5) },
-                      { offset: 1, color: tint(base, 0.0) },
+                      { offset: 0, color: tint(tone, 0.16) },
+                      { offset: 1, color: shade(tone, 0.28) },
                     ],
               },
-              borderColor: isSelected ? t.accent : dark ? tint(base, 0.34) : tint(base, 0.1),
-              borderWidth: isSelected ? 2.6 : degree >= 6 ? 2 : 1.5,
-              shadowBlur: isSelected ? 16 : mastery === 'weak' ? 10 : 4,
-              shadowColor: isSelected
-                ? 'rgba(76,125,240,0.35)'
-                : mastery === 'weak'
-                  ? 'rgba(224,154,76,0.4)'
-                  : t.nodeShadow,
-              opacity: active ? 1 : 0.7,
+              borderColor: isSelected ? t.accent : ring,
+              borderWidth: isSelected ? 3 : mastery === 'new' ? 0 : 2.2,
+              shadowBlur: isSelected ? 20 : mastery === 'weak' ? 13 : 0,
+              shadowColor: isSelected ? 'rgba(47,107,255,0.4)' : 'rgba(226,98,43,0.45)',
+              // 选中只做轻微压暗：整张网始终是全色的，不然一进页面就像蒙了层雾
+              opacity: active ? 1 : 0.62,
             },
             label: {
-              show: labelled.has(node.id),
-              position: labelRight ? 'right' : 'left',
-              distance: compact ? 6 : 8,
-              offset: [0, labelShift],
+              show: layout.labels[node.id]?.show ?? false,
+              position: layout.labels[node.id]?.pos ?? 'right',
+              distance: 5,
               fontSize,
-              fontWeight: isSelected ? 600 : hubIds.has(node.id) ? 560 : 420,
-              color: active ? t.label : t.labelDim,
-              // 白色描边把字从连线上"抠"出来，箭头和虚线再也不会横穿文字
+              fontWeight: isSelected ? 600 : 450,
+              color: t.label,
+              opacity: active ? 1 : 0.55,
+              // 白色描边把字从连线上"抠"出来，网状里也不会被线压住
               textBorderColor: t.halo,
               textBorderWidth: 3,
-              formatter: () => clipLabel(node.name, labelWidth, fontSize),
+              formatter: () => clipLabel(node.name, labelCap, fontSize),
             },
           }
         }),
@@ -341,36 +481,26 @@ function buildOption() {
             source: link.source,
             target: link.target,
             symbol: kind === 'prerequisite' ? ['none', 'arrow'] : ['none', 'none'],
-            symbolSize: kind === 'prerequisite' ? 5.5 : 0,
+            symbolSize: kind === 'prerequisite' ? 5 : 0,
             lineStyle: {
-              color: kind === 'prerequisite' && adjacent ? t.accent : t.edges[kind],
-              width: adjacent ? 2.1 : kind === 'prerequisite' ? 1.55 : 1,
-              type: kind === 'contains' ? [4, 4] : 'solid',
-              curveness: kind === 'related' ? 0.09 : 0.05,
-              opacity: dimmed ? 0.06 : adjacent ? 0.95 : kind === 'related' ? 0.55 : kind === 'contains' ? 0.7 : 0.85,
+              color: adjacent ? t.accent : t.edges[kind],
+              width: adjacent ? 1.9 : kind === 'prerequisite' ? 1.35 : 1.05,
+              type: kind === 'contains' ? [3, 3] : 'solid',
+              curveness: kind === 'related' ? 0.22 : 0.15,
+              opacity: adjacent ? 0.95 : dimmed ? 0.3 : kind === 'related' ? 0.5 : 0.72,
             },
           }
         }),
-        lineStyle: { curveness: 0.06 },
+        lineStyle: { curveness: 0.16 },
         layoutAnimation: false,
         emphasis: {
-          focus: 'adjacency',
-          scale: 1.08,
-          itemStyle: {
-            borderColor: t.accent,
-            borderWidth: 2.4,
-            shadowBlur: 18,
-            shadowColor: 'rgba(47,107,255,0.34)',
-          },
-          lineStyle: { width: 2, opacity: 1, color: t.edges.prerequisite },
+          scale: 1.12,
+          itemStyle: { borderColor: t.accent, borderWidth: 2.6, shadowBlur: 20, shadowColor: 'rgba(47,107,255,0.34)' },
+          lineStyle: { width: 2, opacity: 1, color: t.accent },
           label: { show: true, fontWeight: 600, color: t.label, textBorderColor: t.halo, textBorderWidth: 3 },
         },
-        // 悬停只做"轻压暗"，压太狠会让整张图在演示时塌掉
-        blur: {
-          itemStyle: { opacity: 0.55 },
-          lineStyle: { opacity: 0.22 },
-          label: { opacity: 0.32 },
-        },
+        // 标签位置在 computeLayout 里已经避让好了，这里不再让 ECharts 二次裁剪
+        labelLayout: { hideOverlap: false },
         edgeLabel: { show: false },
       },
     ],
@@ -405,7 +535,7 @@ onMounted(() => {
       }
       size.value = { w, h }
       chart.resize()
-      // 位置是按画布尺寸算的，尺寸一变必须整图重排，否则标题会和列错位
+      // 位置是按画布尺寸算出来的，尺寸一变就得重跑布局
       redraw()
     })
   })
@@ -434,30 +564,5 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div
-    class="relative h-full w-full"
-    :data-canvas="`${Math.round(size.w)}x${Math.round(size.h)}`"
-  >
-    <!-- 章节标题：铺在画布上方的留白带里，和每一列节点严格对齐 -->
-    <div class="pointer-events-none absolute inset-x-0 top-0 z-10 flex h-[10%] items-end">
-      <div
-        v-for="lane in laneHeaders"
-        :key="lane.key"
-        class="absolute flex -translate-x-1/2 items-baseline gap-1.5 pb-1.5"
-        :style="lane.style"
-      >
-        <span class="shrink-0 text-[8.5px] font-medium tabular-nums leading-none text-muted/75">
-          {{ lane.index }}
-        </span>
-        <span class="flex min-w-0 items-center gap-1.5">
-          <span class="h-1.5 w-1.5 shrink-0 rounded-full" :style="{ backgroundColor: lane.tone }" />
-          <span class="truncate text-[11px] font-medium leading-none tracking-tight text-subink">
-            {{ lane.title }}
-          </span>
-        </span>
-      </div>
-    </div>
-    <div ref="el" class="h-full w-full" />
-  </div>
+  <div ref="el" class="h-full w-full" />
 </template>
-
