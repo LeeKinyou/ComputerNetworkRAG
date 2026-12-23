@@ -13,6 +13,7 @@ import {
   LayoutGrid,
   LogOut,
   Menu,
+  Monitor,
   Moon,
   PenLine,
   Route as RouteIcon,
@@ -52,16 +53,21 @@ const { isDark, toggle } = useTheme()
 const navGroups = computed(() => {
   const groups = [
     {
-      title: '',
+      title: '学习主线',
       items: [
         { to: '/', label: '工作台', icon: LayoutDashboard },
         { to: '/chat', label: '智能问答', icon: Bot },
         { to: '/assignments', label: '作业', icon: ClipboardList },
         { to: '/practice', label: '练习中心', icon: PenLine },
-        { to: '/wrongbook', label: '错题本', icon: BookMarked },
         { to: '/graph', label: '知识图谱', icon: Waypoints },
-        { to: '/path', label: '学习计划', icon: RouteIcon },
         { to: '/documents', label: '知识库', icon: BookOpen },
+      ],
+    },
+    {
+      title: '复盘与档案',
+      items: [
+        { to: '/path', label: '学习计划', icon: RouteIcon },
+        { to: '/wrongbook', label: '错题本', icon: BookMarked },
         { to: '/progress', label: '学习报告', icon: TrendingUp },
         { to: '/profile', label: '我的', icon: UserRound },
       ],
@@ -70,7 +76,10 @@ const navGroups = computed(() => {
   if (isTeacher.value) {
     groups.push({
       title: '教师视图',
-      items: [{ to: '/insights', label: '学情分析', icon: BarChart3 }],
+      items: [
+        { to: '/insights', label: '学情分析', icon: BarChart3 },
+        { to: '/screen', label: '演示大屏', icon: Monitor },
+      ],
     })
   }
   return groups
@@ -91,6 +100,7 @@ const labels: Record<string, string> = {
   assignments: '作业',
   practice: '练习中心',
   graph: '知识图谱',
+  learn: '概念导学',
   path: '学习计划',
   documents: '知识库',
   wrongbook: '错题本',
@@ -131,13 +141,14 @@ interface ConceptHit {
 }
 
 const paletteOpen = ref(false)
+const helpOpen = ref(false)
 const keyword = ref('')
 const activeIndex = ref(0)
 const inputRef = ref<HTMLInputElement | null>(null)
 const concepts = ref<ConceptHit[]>([])
 
-async function ensureConcepts() {
-  if (concepts.value.length) return
+async function ensureConcepts(force = false) {
+  if (concepts.value.length && !force) return
   try {
     const graph = await api.get<{
       nodes: { id: string; name: string; desc?: string; chapter_id?: string }[]
@@ -152,7 +163,7 @@ async function ensureConcepts() {
       chapter: titles[node.chapter_id ?? ''] ?? '',
     }))
   } catch {
-    concepts.value = []
+    if (!concepts.value.length) concepts.value = []
   }
 }
 
@@ -168,10 +179,11 @@ watch(keyword, () => (activeIndex.value = 0))
 
 async function openPalette() {
   drawerOpen.value = false
+  helpOpen.value = false
   paletteOpen.value = true
   keyword.value = ''
   activeIndex.value = 0
-  void ensureConcepts()
+  void ensureConcepts(true)
   await nextTick()
   inputRef.value?.focus()
 }
@@ -202,9 +214,12 @@ function onPaletteKeydown(event: KeyboardEvent) {
   }
 }
 
-// Ctrl + K 唤出搜索；Esc 关闭抽屉。不拦截其他快捷键
+// Ctrl + K 唤出搜索；Esc 关闭抽屉或帮助弹窗。不拦截其他快捷键
 function onGlobalKeydown(event: KeyboardEvent) {
-  if (event.key === 'Escape' && drawerOpen.value) drawerOpen.value = false
+  if (event.key === 'Escape') {
+    if (helpOpen.value) helpOpen.value = false
+    else if (drawerOpen.value) drawerOpen.value = false
+  }
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
     event.preventDefault()
     if (paletteOpen.value) closePalette()
@@ -252,8 +267,11 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
 
       <nav class="flex flex-col gap-0.5 p-2.5">
         <template v-for="(group, gi) in navGroups" :key="gi">
-          <div v-if="group.title" class="mt-2 border-t border-line px-1 pb-1 pt-3">
-            <p class="px-2 text-[9px] tracking-[0.08em] text-muted">{{ group.title }}</p>
+          <div
+            v-if="group.title"
+            :class="gi === 0 ? 'px-1 pb-1 pt-1' : 'mt-2 border-t border-line px-1 pb-1 pt-3'"
+          >
+            <p class="px-2 text-[10px] tracking-[0.06em] text-muted">{{ group.title }}</p>
           </div>
           <RouterLink
             v-for="item in group.items"
@@ -311,7 +329,14 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
             <Sun v-if="isDark" :size="16" />
             <Moon v-else :size="16" />
           </button>
-          <button class="icon-btn hidden sm:inline-flex" aria-label="帮助"><HelpCircle :size="16" /></button>
+          <button
+            class="icon-btn hidden sm:inline-flex"
+            aria-label="使用帮助"
+            title="使用帮助与快捷键"
+            @click="helpOpen = true"
+          >
+            <HelpCircle :size="16" />
+          </button>
           <label
             v-if="canSwitch"
             class="flex h-7 min-w-0 items-center gap-1.5 rounded-full bg-brand-soft pl-1 pr-1.5 sm:ml-1"
@@ -485,6 +510,54 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
           </div>
         </div>
       </aside>
+    </div>
+
+    <div
+      v-if="helpOpen"
+      class="fixed inset-0 z-50 flex items-center justify-center bg-ink/25 px-4 backdrop-blur-[2px]"
+      role="dialog"
+      aria-label="使用帮助"
+      @click.self="helpOpen = false"
+    >
+      <div class="w-full max-w-[460px] overflow-hidden rounded-2xl border border-line bg-surface shadow-[0_24px_60px_-18px_rgba(16,24,40,0.35)]">
+        <div class="flex items-center justify-between border-b border-line px-5 py-3.5">
+          <span class="text-[13.5px] font-semibold text-ink">使用帮助与快捷键</span>
+          <button class="icon-btn h-7 w-7" aria-label="关闭帮助" @click="helpOpen = false">
+            <X :size="15" />
+          </button>
+        </div>
+        <div class="space-y-4 px-5 py-4 text-[12px] leading-relaxed text-subink">
+          <div>
+            <p class="font-medium text-ink">常用流程</p>
+            <ul class="mt-1.5 list-disc space-y-1 pl-4 text-[11.5px] text-muted">
+              <li><strong class="font-medium text-subink">智能问答</strong>：每个任务支持多轮追问（如子网换前缀重算），回答可「存为笔记」到「我的」并点击来源定位原文。</li>
+              <li><strong class="font-medium text-subink">练习与错题</strong>：答错题目自动进入错题本，重做答对后自动移出，并实时更新图谱掌握度。</li>
+              <li><strong class="font-medium text-subink">作业批改</strong>：支持文字与拍照作答，教师可在作业页复核改分。</li>
+            </ul>
+          </div>
+          <div>
+            <p class="font-medium text-ink">快捷键</p>
+            <div class="mt-1.5 space-y-1.5 text-[11.5px]">
+              <div class="flex items-center justify-between">
+                <span class="text-muted">全局搜索知识点并跳转图谱</span>
+                <kbd class="rounded-md border border-line bg-tint px-1.5 py-0.5 font-mono text-[10px] text-subink">Ctrl K</kbd>
+              </div>
+              <div class="flex items-center justify-between">
+                <span class="text-muted">智能问答发送 / 换行</span>
+                <kbd class="rounded-md border border-line bg-tint px-1.5 py-0.5 font-mono text-[10px] text-subink">Enter / Shift+Enter</kbd>
+              </div>
+              <div class="flex items-center justify-between">
+                <span class="text-muted">练习中心快捷选题与提交</span>
+                <kbd class="rounded-md border border-line bg-tint px-1.5 py-0.5 font-mono text-[10px] text-subink">1–4 · Enter</kbd>
+              </div>
+            </div>
+          </div>
+          <div class="flex items-center justify-between border-t border-line pt-3 text-[10.5px] text-muted">
+            <span>运行模式</span>
+            <span class="font-mono text-subink">{{ backendTitle }}</span>
+          </div>
+        </div>
+      </div>
     </div>
 
     <div
