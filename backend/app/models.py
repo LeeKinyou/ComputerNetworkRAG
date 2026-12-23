@@ -216,6 +216,34 @@ class StudyNote(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
 
+class UserPlanPreference(Base):
+    """学生学习计划偏好：每日时长预算、聚焦章节与暂缓概念，按 user_key 隔离。"""
+
+    __tablename__ = "user_plan_preferences"
+
+    user_key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    course_id: Mapped[str] = mapped_column(String(36), default="course_cn", index=True)
+    daily_minutes: Mapped[int] = mapped_column(Integer, default=45)
+    focus_chapter_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    skipped_concepts: Mapped[list] = mapped_column(JSON, default=list)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
+
+
+class SubnetDrillAttempt(Base):
+    """子网计算填空训练记录：确定性判分并归因错因，支撑真实错因统计。"""
+
+    __tablename__ = "subnet_drill_attempts"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    course_id: Mapped[str] = mapped_column(String(36), index=True)
+    user_key: Mapped[str] = mapped_column(String(64), default="demo_user", index=True)
+    ip: Mapped[str] = mapped_column(String(32))
+    prefix: Mapped[int] = mapped_column(Integer)
+    is_correct: Mapped[bool] = mapped_column(Boolean, default=False)
+    error_type: Mapped[str] = mapped_column(String(32), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
 class Question(Base):
     """课程题库：单选与判断，答案与解析只在提交后返回。"""
 

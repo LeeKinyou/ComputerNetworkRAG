@@ -374,6 +374,14 @@ async def test_attempts_are_scoped_by_user(stub_agent):
         assert theirs.json()["total"] == 1
 
 
+async def test_attempt_without_explicit_user_key_returns_real_stats(stub_agent):
+    async with api_harness() as (client, factory):
+        await seed_course(factory)
+        resp = await client.post("/api/v2/practice/attempts", json={"question_id": "q_arp", "answer": "B"})
+        assert resp.status_code == 201
+        assert resp.json()["stats"] == {"total": 1, "correct": 1, "rate": 100}
+
+
 async def test_list_session_runs_returns_all_turns_and_enforces_owner(stub_agent):
     async with api_harness() as (client, factory):
         async with factory() as session:

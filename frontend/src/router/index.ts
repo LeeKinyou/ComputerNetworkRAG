@@ -13,6 +13,7 @@ const router = createRouter({
     { path: '/', name: 'overview', component: () => import('@/pages/OverviewPage.vue') },
     { path: '/assignments', name: 'assignments', component: () => import('@/pages/AssignmentsPage.vue') },
     { path: '/graph', name: 'graph', component: () => import('@/pages/GraphPage.vue') },
+    { path: '/learn/:id', name: 'learn', component: () => import('@/pages/LearnConceptPage.vue') },
     { path: '/path', name: 'path', component: () => import('@/pages/PathPage.vue') },
     { path: '/rag', redirect: { path: '/chat', query: { mode: 'rag' } } },
     { path: '/chat', name: 'chat', component: () => import('@/pages/ChatPage.vue') },

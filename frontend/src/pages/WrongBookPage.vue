@@ -10,13 +10,17 @@ const router = useRouter()
 const { currentKey } = useStudent()
 const data = ref<WrongBook | null>(null)
 const loading = ref(false)
+const loadError = ref('')
 
 async function load() {
   loading.value = true
+  loadError.value = ''
   try {
-    data.value = await api.get<WrongBook>(`/practice/wrongbook?user_key=${currentKey.value}`)
+    const q = currentKey.value ? `?user_key=${currentKey.value}` : ''
+    data.value = await api.get<WrongBook>(`/practice/wrongbook${q}`)
   } catch {
     data.value = null
+    loadError.value = '错题本加载失败，请确认服务正常后重试。'
   } finally {
     loading.value = false
   }
@@ -61,6 +65,20 @@ watch(currentKey, load)
         <span v-else>去练习</span>
         <ArrowRight :size="13" />
       </RouterLink>
+    </div>
+
+    <div
+      v-if="loadError"
+      class="mt-4 flex items-center justify-between gap-3 rounded-2xl border border-warn/35 bg-warn/8 px-4 py-3 text-[11.5px] text-warn"
+    >
+      <span>{{ loadError }}</span>
+      <button
+        class="pill-btn h-7 border border-warn/30 bg-surface px-2.5 text-[10.5px] text-subink hover:text-ink"
+        @click="load"
+      >
+        <RotateCcw :size="11" />
+        重试
+      </button>
     </div>
 
     <div class="mt-4 grid grid-cols-3 gap-2 sm:mt-6 sm:gap-3">

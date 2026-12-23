@@ -22,6 +22,7 @@ import type {
   AnalyticsOverview,
   LearningPlan,
   LearningTask,
+  LearningTrend,
   PendingRun,
   PracticeAttemptRow,
   WrongBook,
@@ -36,6 +37,7 @@ const isTeacher = computed(() => user.value?.role === 'teacher')
 const plan = ref<LearningPlan | null>(null)
 const concepts = ref<AnalyticsConcept[]>([])
 const attempts = ref<PracticeAttemptRow[]>([])
+const trend7 = ref<LearningTrend | null>(null)
 const overview = ref<AnalyticsOverview | null>(null)
 const wrongbook = ref<WrongBook | null>(null)
 const classCovered = ref(0)
@@ -43,34 +45,38 @@ const classTotal = ref(0)
 const pendingRuns = ref<PendingRun[]>([])
 const deciding = ref('')
 const decisionError = ref('')
+const loadError = ref('')
 
 async function load() {
   const key = currentKey.value
-  try {
-    const [p, c, a, o, w, cc, pr] = await Promise.all([
-      api.get<LearningPlan>(`/learning/next?user_key=${key}&limit=3`),
-      api.get<{ items: AnalyticsConcept[] }>(`/analytics/concepts?user_key=${key}`),
-      api.get<{ items: PracticeAttemptRow[] }>(`/practice/attempts?user_key=${key}&limit=20`),
-      api.get<AnalyticsOverview>('/analytics/overview'),
-      api.get<WrongBook>(`/practice/wrongbook?user_key=${key}`),
-      api.get<{ covered_concepts: number; total_concepts: number }>('/analytics/concepts'),
-      api.get<{ items: PendingRun[] }>(`/runs/pending?user_key=${key}`),
-    ])
-    plan.value = p
-    concepts.value = c.items ?? []
-    attempts.value = a.items ?? []
-    overview.value = o
-    wrongbook.value = w
-    classCovered.value = cc.covered_concepts ?? 0
-    classTotal.value = cc.total_concepts ?? 0
-    pendingRuns.value = pr.items ?? []
-  } catch {
-    plan.value = null
-    concepts.value = []
-    attempts.value = []
-    overview.value = null
-    wrongbook.value = null
-    pendingRuns.value = []
+  const uq = key ? `user_key=${key}` : ''
+  const uqAmp = uq ? `&${uq}` : ''
+  const uqMark = uq ? `?${uq}` : ''
+  loadError.value = ''
+
+  const [pRes, cRes, aRes, tRes, oRes, wRes, ccRes, prRes] = await Promise.allSettled([
+    api.get<LearningPlan>(`/learning/next?limit=3${uqAmp}`),
+    api.get<{ items: AnalyticsConcept[] }>(`/analytics/concepts${uqMark}`),
+    api.get<{ items: PracticeAttemptRow[] }>(`/practice/attempts?limit=10${uqAmp}`),
+    api.get<LearningTrend>(`/learning/trend?days=7${uqAmp}`),
+    api.get<AnalyticsOverview>('/analytics/overview'),
+    api.get<WrongBook>(`/practice/wrongbook${uqMark}`),
+    api.get<{ covered_concepts: number; total_concepts: number }>('/analytics/concepts'),
+    api.get<{ items: PendingRun[] }>(`/runs/pending${uqMark}`),
+  ])
+
+  plan.value = pRes.status === 'fulfilled' ? pRes.value : null
+  concepts.value = cRes.status === 'fulfilled' ? cRes.value.items ?? [] : []
+  attempts.value = aRes.status === 'fulfilled' ? aRes.value.items ?? [] : []
+  trend7.value = tRes.status === 'fulfilled' ? tRes.value : null
+  overview.value = oRes.status === 'fulfilled' ? oRes.value : null
+  wrongbook.value = wRes.status === 'fulfilled' ? wRes.value : null
+  classCovered.value = ccRes.status === 'fulfilled' ? ccRes.value.covered_concepts ?? 0 : 0
+  classTotal.value = ccRes.status === 'fulfilled' ? ccRes.value.total_concepts ?? 0 : 0
+  pendingRuns.value = prRes.status === 'fulfilled' ? prRes.value.items ?? [] : []
+
+  if (pRes.status === 'rejected') {
+    loadError.value = '学习数据加载失败，请确认服务正常后重试。'
   }
 }
 
@@ -84,9 +90,10 @@ const tasks = computed(() => plan.value?.tasks ?? [])
 const mainTask = computed(() => tasks.value[0] ?? null)
 const totalMinutes = computed(() => tasks.value.reduce((sum, task) => sum + task.minutes, 0))
 
-const headline = computed(() =>
-  mainTask.value ? `今天先把「${mainTask.value.title}」补上` : '今天没有待补的知识点',
-)
+const headline = computed(() => {
+  if (loadError.value && !plan.value) return '暂时无法加载今日学习安排'
+  return mainTask.value ? `今天先把「${mainTask.value.title}」补上` : '今天没有待补的知识点'
+})
 const subline = computed(() => {
   if (!tasks.value.length) {
     return `当前覆盖 ${plan.value?.summary.covered ?? 0}/${plan.value?.summary.total ?? 0} 个知识点`
@@ -101,10 +108,15 @@ const taskTone: Record<string, string> = {
   practice: 'bg-success/12 text-success',
   submit: 'bg-brand-soft text-brand',
 }
-const taskPath = (task: LearningTask) =>
-  task.kind === 'assignment'
-    ? { path: '/assignments', query: task.assignment_id ? { focus: task.assignment_id } : {} }
-    : { path: '/practice', query: task.concept_id ? { concept: task.concept_id } : {} }
+const taskPath = (task: LearningTask) => {
+  if (task.kind === 'assignment') {
+    return { path: '/assignments', query: task.assignment_id ? { focus: task.assignment_id } : {} }
+  }
+  if (task.action === 'learn' && task.concept_id) {
+    return { path: `/learn/${task.concept_id}` }
+  }
+  return { path: '/practice', query: task.concept_id ? { concept: task.concept_id } : {} }
+}
 
 /** 当前最需要收尾的一章：有知识点且正确率最低 */
 const focusChapter = computed(() => {
@@ -130,20 +142,19 @@ const stateLabel: Record<string, string> = {
 }
 
 const rhythm = computed(() => {
+  const labels = ['日', '一', '二', '三', '四', '五', '六']
+  if (trend7.value?.items?.length) {
+    return trend7.value.items.slice(-7).map((item) => {
+      const d = new Date(`${item.date}T00:00:00`)
+      return { day: labels[d.getDay()] ?? '', value: item.attempts }
+    })
+  }
   const DAY = 86400000
   const today = new Date()
   today.setHours(0, 0, 0, 0)
-  const counts = new Map<string, number>()
-  for (const attempt of attempts.value) {
-    const d = new Date(attempt.created_at)
-    const key = `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`
-    counts.set(key, (counts.get(key) ?? 0) + 1)
-  }
-  const labels = ['日', '一', '二', '三', '四', '五', '六']
   return Array.from({ length: 7 }, (_, i) => {
     const d = new Date(today.getTime() - (6 - i) * DAY)
-    const key = `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`
-    return { day: labels[d.getDay()], value: counts.get(key) ?? 0 }
+    return { day: labels[d.getDay()], value: 0 }
   })
 })
 
@@ -218,6 +229,20 @@ function timeLabel(value: string) {
           开始今天的学习
         </RouterLink>
       </div>
+    </div>
+
+    <div
+      v-if="loadError"
+      class="mt-4 flex items-center justify-between gap-3 rounded-2xl border border-warn/35 bg-warn/8 px-4 py-3 text-[11.5px] text-warn"
+    >
+      <span>{{ loadError }}</span>
+      <button
+        class="pill-btn h-7 border border-warn/30 bg-surface px-2.5 text-[10.5px] text-subink hover:text-ink"
+        @click="load"
+      >
+        <RefreshCw :size="11" />
+        重试
+      </button>
     </div>
 
     <div class="mt-6 grid grid-cols-[minmax(0,1fr)] items-start gap-4 xl:grid-cols-[minmax(0,1fr)_320px]">

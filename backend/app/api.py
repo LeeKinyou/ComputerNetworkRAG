@@ -63,13 +63,15 @@ from app.models import (
     StudyNote,
     Submission,
     SubmissionItem,
+    SubnetDrillAttempt,
     User,
+    UserPlanPreference,
 )
 from app.practice import answer_summary
 from app.profile import build_profile
 from app.retrieval import retriever
 from app.seed import COURSE_ID
-from app.tools import get_concept
+from app.tools import get_concept, subnet
 from app.util import iso, new_id, utcnow
 
 router = APIRouter(prefix="/api/v2")
@@ -1353,6 +1355,181 @@ async def list_questions(
     }
 
 
+@router.get("/questions/{question_id}/reveal")
+async def reveal_question(question_id: str, session: SessionDep) -> dict:
+    """学生点「不确定，先看解析」时仅返回答案与解析，不记入猜测作答，避免污染掌握度画像。"""
+    question = await session.get(Question, question_id)
+    if question is None or question.course_id != COURSE_ID:
+        raise _fail(404, "QUESTION_NOT_FOUND", "题目不存在")
+    return {
+        "question_id": question.id,
+        "expected": question.answer,
+        "explanation": question.explanation,
+        "source": question.source,
+    }
+
+
+SUBNET_DRILL_POOL = [
+    ("192.168.10.137", 27, "medium"),
+    ("192.168.10.75", 26, "easy"),
+    ("10.12.45.200", 26, "medium"),
+    ("172.16.33.90", 28, "medium"),
+    ("192.168.5.73", 29, "medium"),
+    ("10.0.19.140", 25, "easy"),
+    ("172.20.14.210", 27, "medium"),
+    ("192.168.88.19", 30, "hard"),
+    ("10.8.3.130", 23, "hard"),
+    ("172.18.100.55", 28, "medium"),
+    ("192.168.42.195", 26, "easy"),
+    ("10.20.30.118", 29, "hard"),
+]
+
+ERROR_TYPE_LABELS = {
+    "block_alignment": "块对齐错误（网络地址未按块大小取整）",
+    "broadcast_calc": "广播地址错误（块边界或末主机混淆）",
+    "usable_formula": "可用主机数忘减 2（未扣除网络与广播地址）",
+    "other": "主机数或掩码换算偏差",
+}
+
+
+class SubnetDrillCheckIn(BaseModel):
+    ip: str = Field(min_length=7, max_length=32)
+    prefix: int = Field(ge=8, le=30)
+    network_address: str = Field(default="", max_length=32)
+    broadcast_address: str = Field(default="", max_length=32)
+    usable_host_count: int | None = None
+    user_key: str | None = Field(default=None, max_length=64)
+
+
+@router.get("/practice/subnet-drill")
+async def list_subnet_drills(count: int = Query(5, ge=1, le=12)) -> dict:
+    """生成一组 IPv4 子网划分填空题（不下发答案，交卷由确定性 subnet 工具批改）。"""
+    picked = random.sample(SUBNET_DRILL_POOL, min(count, len(SUBNET_DRILL_POOL)))
+    return {
+        "items": [
+            {
+                "id": f"drill_{ip}_{prefix}",
+                "ip": ip,
+                "prefix": prefix,
+                "cidr": f"{ip}/{prefix}",
+                "difficulty": difficulty,
+                "prompt": f"已知主机地址 {ip}/{prefix}（常规局域网约定），求所属子网的网络地址、广播地址与可用主机数。",
+            }
+            for ip, prefix, difficulty in picked
+        ]
+    }
+
+
+@router.post("/practice/subnet-drill/check", status_code=201)
+async def check_subnet_drill(
+    payload: SubnetDrillCheckIn, request: Request, session: SessionDep
+) -> dict:
+    """用确定性 subnet 工具逐项判分并归因错因，记录到子网训练表供教师学情统计。"""
+    user_key = ensure_owner(current_account(request), payload.user_key)
+    calc = subnet(payload.ip, payload.prefix, "traditional_lan")
+    if calc.status != "ok":
+        raise _fail(400, calc.error_code or "INVALID_SUBNET", "无效的 IPv4 地址或前缀")
+    data = calc.data
+    given_net = payload.network_address.strip()
+    given_bcast = payload.broadcast_address.strip()
+    given_usable = payload.usable_host_count
+
+    net_ok = given_net == data["network_address"]
+    bcast_ok = given_bcast == data["broadcast_address"]
+    usable_ok = given_usable is not None and int(given_usable) == int(data["usable_host_count"])
+    correct = net_ok and bcast_ok and usable_ok
+
+    error_type = ""
+    reasons: list[str] = []
+    if not net_ok:
+        error_type = "block_alignment"
+        reasons.append(
+            f"网络地址应按块大小 {data['block_size']} 对齐，{payload.ip}/{payload.prefix} 落在 {data['network_address']}–{data['broadcast_address']} 区间。"
+        )
+    if not bcast_ok:
+        if not error_type:
+            error_type = "broadcast_calc"
+        if given_bcast == data["last_host"]:
+            reasons.append(f"你填的是最后一个可用主机地址 {data['last_host']}，广播地址应是区间末尾 {data['broadcast_address']}。")
+        else:
+            reasons.append(f"广播地址为网络地址加上块大小减一：{data['broadcast_address']}。")
+    if not usable_ok:
+        if not error_type:
+            error_type = "usable_formula" if given_usable == data["block_size"] else "other"
+        if given_usable == data["block_size"]:
+            reasons.append(f"块大小为 {data['block_size']}，常规局域网需去掉网络与广播地址，可用主机为 {data['usable_host_count']}。")
+        else:
+            reasons.append(f"主机位为 {32 - payload.prefix} 位，可用主机数 = 2^{32 - payload.prefix} - 2 = {data['usable_host_count']}。")
+
+    session.add(
+        SubnetDrillAttempt(
+            course_id=COURSE_ID,
+            user_key=user_key,
+            ip=data["ip"],
+            prefix=data["prefix"],
+            is_correct=correct,
+            error_type=error_type,
+        )
+    )
+    await session.commit()
+
+    return {
+        "correct": correct,
+        "fields": {"network": net_ok, "broadcast": bcast_ok, "usable": usable_ok},
+        "expected": {
+            "network_address": data["network_address"],
+            "broadcast_address": data["broadcast_address"],
+            "first_host": data["first_host"],
+            "last_host": data["last_host"],
+            "usable_host_count": data["usable_host_count"],
+            "block_size": data["block_size"],
+            "mask": data["mask"],
+        },
+        "error_type": error_type,
+        "error_label": ERROR_TYPE_LABELS.get(error_type, ""),
+        "explanation": (
+            f"全部正确！块大小 {data['block_size']}，可用范围 {data['first_host']} – {data['last_host']}。"
+            if correct
+            else " ".join(reasons)
+        ),
+    }
+
+
+@router.get("/analytics/error-types")
+async def analytics_error_types(
+    session: SessionDep,
+    course_id: str = COURSE_ID,
+    user_key: str | None = Depends(analytics_scope),
+    days: int | None = Query(default=None, ge=1, le=365),
+) -> dict:
+    """子网计算真实错因分布：来自学生子网计算训练的确定性诊断记录。"""
+    stmt = select(SubnetDrillAttempt).where(SubnetDrillAttempt.course_id == course_id)
+    if user_key:
+        stmt = stmt.where(SubnetDrillAttempt.user_key == user_key)
+    if days is not None:
+        stmt = stmt.where(SubnetDrillAttempt.created_at >= utcnow() - timedelta(days=days))
+    rows = (await session.execute(stmt)).scalars().all()
+    wrong = [row for row in rows if not row.is_correct and row.error_type]
+    counts = Counter(row.error_type for row in wrong)
+    total_wrong = len(wrong)
+    items = [
+        {
+            "key": key,
+            "label": label.split("（")[0],
+            "detail": label,
+            "count": counts.get(key, 0),
+            "pct": round(counts.get(key, 0) * 100 / total_wrong) if total_wrong else 0,
+        }
+        for key, label in ERROR_TYPE_LABELS.items()
+    ]
+    items.sort(key=lambda item: (-item["count"], item["key"]))
+    return {
+        "total_drills": len(rows),
+        "wrong_drills": total_wrong,
+        "items": items,
+    }
+
+
 @router.get("/questions/recommended")
 async def recommended_questions(
     session: SessionDep,
@@ -1577,7 +1754,7 @@ async def create_attempt(payload: AttemptIn, request: Request, session: SessionD
     )
     session.add(attempt)
     await session.commit()
-    stats = await _attempt_stats(session, payload.user_key, COURSE_ID)
+    stats = await _attempt_stats(session, user_key, COURSE_ID)
     return {
         "attempt_id": attempt.id,
         "correct": summary["correct"],
@@ -1855,6 +2032,57 @@ async def learning_trend(
     }
 
 
+class PlanPreferenceIn(BaseModel):
+    daily_minutes: int = Field(default=45, ge=15, le=180)
+    focus_chapter_id: str | None = Field(default=None, max_length=36)
+    skipped_concepts: list[str] = Field(default_factory=list)
+    user_key: str | None = Field(default=None, max_length=64)
+
+
+def _pref_payload(pref: UserPlanPreference | None, user_key: str) -> dict:
+    return {
+        "user_key": user_key,
+        "daily_minutes": pref.daily_minutes if pref else 45,
+        "focus_chapter_id": pref.focus_chapter_id if pref else None,
+        "skipped_concepts": list(pref.skipped_concepts or []) if pref else [],
+    }
+
+
+@router.get("/learning/preferences")
+async def get_plan_preferences(
+    session: SessionDep,
+    user_key: str = Depends(scoped_user_key),
+) -> dict:
+    pref = await session.get(UserPlanPreference, user_key)
+    return _pref_payload(pref, user_key)
+
+
+@router.put("/learning/preferences")
+async def update_plan_preferences(
+    payload: PlanPreferenceIn,
+    request: Request,
+    session: SessionDep,
+) -> dict:
+    user_key = ensure_owner(current_account(request), payload.user_key)
+    cleaned_skips = list(dict.fromkeys(str(item).strip() for item in payload.skipped_concepts if str(item).strip()))[:30]
+    pref = await session.get(UserPlanPreference, user_key)
+    if pref is None:
+        pref = UserPlanPreference(
+            user_key=user_key,
+            course_id=COURSE_ID,
+            daily_minutes=payload.daily_minutes,
+            focus_chapter_id=(payload.focus_chapter_id or "").strip() or None,
+            skipped_concepts=cleaned_skips,
+        )
+        session.add(pref)
+    else:
+        pref.daily_minutes = payload.daily_minutes
+        pref.focus_chapter_id = (payload.focus_chapter_id or "").strip() or None
+        pref.skipped_concepts = cleaned_skips
+    await session.commit()
+    return _pref_payload(pref, user_key)
+
+
 @router.get("/learning/next")
 async def learning_next(
     session: SessionDep,
@@ -1862,8 +2090,12 @@ async def learning_next(
     user_key: str = Depends(scoped_user_key),
     limit: int = Query(3, ge=1, le=6),
 ) -> dict:
-    """按掌握度与先修关系给出「下一步做什么」；只做建议，不改任何数据。"""
+    """按掌握度、先修关系与个人计划偏好给出「下一步做什么」。"""
     profile = await build_profile(session, user_key, course_id)
+    pref = await session.get(UserPlanPreference, user_key)
+    skipped_set = set(pref.skipped_concepts or []) if pref else set()
+    focus_chapter = pref.focus_chapter_id if pref else None
+    budget_minutes = pref.daily_minutes if pref else 90
     chapters = {
         chapter.id: chapter
         for chapter in (await session.execute(select(Chapter).where(Chapter.course_id == course_id))).scalars().all()
@@ -2031,8 +2263,17 @@ async def learning_next(
 
     order = {"weak": 0, "no_data": 1, "normal": 2}
     candidates = sorted(
-        (item for item in profile["concepts"] if item["state"] in order),
-        key=lambda item: (order[item["state"]], item["rate"], -item["attempts"]),
+        (
+            item
+            for item in profile["concepts"]
+            if item["state"] in order and item["concept_id"] not in skipped_set
+        ),
+        key=lambda item: (
+            0 if focus_chapter and item.get("chapter_id") == focus_chapter else 1,
+            order[item["state"]],
+            item["rate"],
+            -item["attempts"],
+        ),
     )
 
     tasks: list[dict] = []
@@ -2110,7 +2351,7 @@ async def learning_next(
         if len(week) >= 4:
             rest_index = index
             break
-        if week and minutes + task["minutes"] > 90:
+        if week and minutes + task["minutes"] > budget_minutes:
             rest_index = index
             break
         week.append(task)
@@ -2155,6 +2396,7 @@ async def learning_next(
                 "tasks": rest,
             },
         ],
+        "preferences": _pref_payload(pref, user_key),
         "chapters": chapter_rows,
     }
 

@@ -202,6 +202,13 @@ export interface LearningChapter {
   rate: number
 }
 
+export interface PlanPreferences {
+  user_key: string
+  daily_minutes: number
+  focus_chapter_id: string | null
+  skipped_concepts: string[]
+}
+
 export interface LearningPlan {
   user_key: string
   summary: {
@@ -217,6 +224,57 @@ export interface LearningPlan {
   chapters: LearningChapter[]
   /** 阶段化路径：本周 / 接下来；旧页面可继续只读 tasks */
   stages?: LearningStage[]
+  preferences?: PlanPreferences
+}
+
+export interface SubnetDrillItem {
+  id: string
+  ip: string
+  prefix: number
+  cidr: string
+  difficulty: string
+  prompt: string
+}
+
+export interface SubnetDrillCheckResult {
+  correct: boolean
+  fields: { network: boolean; broadcast: boolean; usable: boolean }
+  expected: {
+    network_address: string
+    broadcast_address: string
+    first_host: string
+    last_host: string
+    usable_host_count: number
+    block_size: number
+    mask: string
+  }
+  error_type: string
+  error_label: string
+  explanation: string
+}
+
+export interface ErrorTypeStat {
+  key: string
+  label: string
+  detail: string
+  count: number
+  pct: number
+}
+
+export interface PracticeStatsDto {
+  total: number
+  correct: number
+  rate: number
+  by_chapter: { chapter_id: string; label: string; attempts: number; correct: number; rate: number }[]
+  wrong_questions: { question_id: string; stem: string; chapter_id: string; wrong_count: number }[]
+  assignment_summary?: {
+    submitted: number
+    graded: number
+    pending: number
+    total_score: number
+    total_max: number
+    avg_rate: number
+  }
 }
 
 const BASE = '/api/v2'
@@ -255,6 +313,8 @@ export const api = {
   get: <T>(path: string) => request<T>(path),
   post: <T>(path: string, body?: unknown) =>
     request<T>(path, { method: 'POST', body: body === undefined ? undefined : JSON.stringify(body) }),
+  put: <T>(path: string, body?: unknown) =>
+    request<T>(path, { method: 'PUT', body: body === undefined ? undefined : JSON.stringify(body) }),
   patch: <T>(path: string, body?: unknown) =>
     request<T>(path, { method: 'PATCH', body: body === undefined ? undefined : JSON.stringify(body) }),
   upload: <T>(path: string, form: FormData) => request<T>(path, { method: 'POST', body: form }),
