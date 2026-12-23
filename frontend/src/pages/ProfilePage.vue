@@ -8,45 +8,76 @@ import {
   FileText,
   Keyboard,
   Moon,
+  RefreshCw,
   Settings2,
+  StickyNote,
   Sun,
+  Trash2,
   UserRound,
   XCircle,
 } from 'lucide-vue-next'
 import { api } from '@/api/client'
-import type { LearningPlan, PracticeAttemptRow, WrongBook } from '@/api/client'
+import type { LearningPlan, PracticeAttemptRow, StudyNoteDto, WrongBook } from '@/api/client'
+import { useAuth } from '@/composables/useAuth'
 import { useTheme } from '@/composables/useTheme'
 import { useStudent } from '@/composables/useStudent'
 
 const { current, currentKey } = useStudent()
+const { authEnabled } = useAuth()
 const { isDark, toggle } = useTheme()
 const themeLabel = computed(() => (isDark.value ? '深色' : '浅色'))
 
 const plan = ref<LearningPlan | null>(null)
 const attempts = ref<PracticeAttemptRow[]>([])
+const totalAttempts = ref(0)
 const wrongbook = ref<WrongBook | null>(null)
+const notes = ref<StudyNoteDto[]>([])
+const expandedNoteId = ref('')
+const deletingNoteId = ref('')
+const loadError = ref('')
 const sessions = ref<
   { id: string; title: string; last_run?: { question: string; status: string; created_at: string } | null }[]
 >([])
 
 async function load() {
   const key = currentKey.value
+  const uq = key ? `user_key=${key}` : ''
+  const uqAmp = uq ? `&${uq}` : ''
+  const uqMark = uq ? `?${uq}` : ''
+  loadError.value = ''
+
+  const [pRes, aRes, sStatRes, wRes, sRes, nRes] = await Promise.allSettled([
+    api.get<LearningPlan>(`/learning/next?limit=3${uqAmp}`),
+    api.get<{ items: PracticeAttemptRow[] }>(`/practice/attempts?limit=30${uqAmp}`),
+    api.get<{ total: number; correct: number; rate: number }>(`/practice/stats${uqMark}`),
+    api.get<WrongBook>(`/practice/wrongbook${uqMark}`),
+    api.get<{ items: typeof sessions.value }>(`/chat-sessions${uqMark}`),
+    api.get<{ items: StudyNoteDto[] }>(`/notes${uqMark}`),
+  ])
+
+  plan.value = pRes.status === 'fulfilled' ? pRes.value : null
+  attempts.value = aRes.status === 'fulfilled' ? aRes.value.items ?? [] : []
+  totalAttempts.value =
+    sStatRes.status === 'fulfilled' ? sStatRes.value.total : attempts.value.length
+  wrongbook.value = wRes.status === 'fulfilled' ? wRes.value : null
+  sessions.value = sRes.status === 'fulfilled' ? sRes.value.items ?? [] : []
+  notes.value = nRes.status === 'fulfilled' ? nRes.value.items ?? [] : []
+
+  if (pRes.status === 'rejected' && aRes.status === 'rejected') {
+    loadError.value = '个人数据加载失败，请确认服务正常后重试。'
+  }
+}
+
+async function removeNote(id: string) {
+  if (deletingNoteId.value) return
+  deletingNoteId.value = id
   try {
-    const [p, a, w, s] = await Promise.all([
-      api.get<LearningPlan>(`/learning/next?user_key=${key}&limit=3`),
-      api.get<{ items: PracticeAttemptRow[] }>(`/practice/attempts?user_key=${key}&limit=30`),
-      api.get<WrongBook>(`/practice/wrongbook?user_key=${key}`),
-      api.get<{ items: typeof sessions.value }>(`/chat-sessions?user_key=${key}`),
-    ])
-    plan.value = p
-    attempts.value = a.items ?? []
-    wrongbook.value = w
-    sessions.value = s.items ?? []
-  } catch {
-    plan.value = null
-    attempts.value = []
-    wrongbook.value = null
-    sessions.value = []
+    const q = currentKey.value ? `?user_key=${currentKey.value}` : ''
+    await api.del(`/notes/${id}${q}`)
+    notes.value = notes.value.filter((item) => item.id !== id)
+    if (expandedNoteId.value === id) expandedNoteId.value = ''
+  } finally {
+    deletingNoteId.value = ''
   }
 }
 
@@ -75,11 +106,17 @@ const filtered = computed(() => {
 const visible = computed(() => filtered.value.slice(0, 12))
 
 const stats = computed(() => [
-  { label: '累计作答', value: attempts.value.length },
+  { label: '累计作答', value: totalAttempts.value },
+  { label: '已存笔记', value: notes.value.length },
   { label: '覆盖概念', value: plan.value?.summary.covered ?? 0 },
-  { label: '薄弱概念', value: plan.value?.summary.weak ?? 0 },
   { label: '待复习', value: wrongbook.value?.unresolved ?? 0 },
 ])
+
+const identityNote = computed(() =>
+  authEnabled.value
+    ? '当前账号已登录，学习记录与笔记按个人隔离保存。'
+    : '本地演示模式（未启用登录校验），可在顶栏切换学生身份。',
+)
 
 const recentSessions = computed(() => sessions.value.filter((item) => item.last_run).slice(0, 4))
 
@@ -121,6 +158,20 @@ function exportAttempts() {
       <h1 class="text-[26px] font-semibold leading-tight tracking-[-0.025em]">我的</h1>
     </div>
 
+    <div
+      v-if="loadError"
+      class="mt-4 flex items-center justify-between gap-3 rounded-2xl border border-warn/35 bg-warn/8 px-4 py-3 text-[11.5px] text-warn"
+    >
+      <span>{{ loadError }}</span>
+      <button
+        class="pill-btn h-7 border border-warn/30 bg-surface px-2.5 text-[10.5px] text-subink hover:text-ink"
+        @click="load"
+      >
+        <RefreshCw :size="11" />
+        重试
+      </button>
+    </div>
+
     <div class="mt-6 grid grid-cols-[minmax(0,1fr)] items-start gap-4 xl:grid-cols-[296px_minmax(0,1fr)]">
       <section class="surface p-5">
         <div class="flex items-center gap-3">
@@ -158,11 +209,54 @@ function exportAttempts() {
         </div>
 
         <p class="mt-4 text-[10px] leading-relaxed text-muted">
-          演示用本地身份，未接入统一认证；身份在顶栏切换。
+          {{ identityNote }}
         </p>
       </section>
 
       <div class="flex flex-col gap-4">
+        <section class="surface overflow-hidden">
+          <header class="flex items-center justify-between border-b border-line px-4 py-3 sm:px-5 sm:py-3.5">
+            <div class="flex items-center gap-2">
+              <StickyNote :size="14" class="text-muted" />
+              <h2 class="text-[12.5px] font-medium">我的笔记</h2>
+              <span class="rounded-md bg-tint px-1.5 py-0.5 text-[10px] text-muted">{{ notes.length }}</span>
+            </div>
+            <span class="text-[10px] text-muted">在智能问答中点「存为笔记」会归档到这里</span>
+          </header>
+          <ul v-if="notes.length" class="divide-y divide-line">
+            <li v-for="note in notes" :key="note.id" class="px-4 py-3 sm:px-5">
+              <div class="flex items-start justify-between gap-3">
+                <button
+                  class="min-w-0 flex-1 text-left"
+                  @click="expandedNoteId = expandedNoteId === note.id ? '' : note.id"
+                >
+                  <p class="text-[12px] font-medium text-ink">{{ note.title }}</p>
+                  <p
+                    class="mt-1 whitespace-pre-wrap text-[11px] leading-relaxed text-muted"
+                    :class="expandedNoteId === note.id ? '' : 'line-clamp-2'"
+                  >
+                    {{ note.content }}
+                  </p>
+                </button>
+                <div class="flex shrink-0 items-center gap-2">
+                  <span class="font-mono text-[9.5px] text-muted">{{ timeLabel(note.created_at) }}</span>
+                  <button
+                    class="icon-btn h-7 w-7 text-muted hover:text-[#E36A6A]"
+                    :disabled="deletingNoteId === note.id"
+                    aria-label="删除笔记"
+                    @click="removeNote(note.id)"
+                  >
+                    <Trash2 :size="13" />
+                  </button>
+                </div>
+              </div>
+            </li>
+          </ul>
+          <div v-else class="px-5 py-7 text-center text-[11px] text-muted">
+            还没有保存的笔记，在智能问答里点「存为笔记」即可收藏重点。
+          </div>
+        </section>
+
         <section class="surface overflow-hidden">
           <header class="flex flex-wrap items-center justify-between gap-2 border-b border-line px-4 py-3 sm:px-5 sm:py-3.5">
             <div class="flex items-center gap-2">
@@ -305,10 +399,10 @@ function exportAttempts() {
         <div class="flex items-center justify-between text-[9.5px] text-muted">
           <span class="flex items-center gap-1.5">
             <UserRound :size="11" />
-            本地演示账号，未接入统一身份认证
+            {{ authEnabled ? '已启用登录鉴权，仅展示本人记录' : '本地演示模式，未启用登录校验' }}
           </span>
           <button class="flex items-center gap-1 text-brand hover:underline" @click="exportAttempts">
-            导出练习记录
+            导出最近练习记录
             <ArrowUpRight :size="10" />
           </button>
         </div>

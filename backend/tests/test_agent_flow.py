@@ -215,6 +215,29 @@ async def test_cidr_question_produces_calculation_card(monkeypatch):
         assert types.count("observation") == 2
 
 
+async def test_cidr_followup_reuses_previous_ip(monkeypatch):
+    async with agent_harness(
+        monkeypatch,
+        [
+            ("r1", "计算 192.168.10.137/27 的网络地址和可用主机数", "agent"),
+            ("r2", "换成 /28 呢？", "agent"),
+        ],
+    ) as factory:
+        await agent.execute_run("r1")
+        await agent.execute_run("r2")
+
+        async with factory() as session:
+            run2 = await session.get(Run, "r2")
+            assert run2.status == "completed"
+            assert len(run2.cards) == 1
+            data = run2.cards[0]["data"]
+            assert data["ip"] == "192.168.10.137"
+            assert data["prefix"] == 28
+            assert data["network_address"] == "192.168.10.128"
+            assert data["broadcast_address"] == "192.168.10.143"
+            assert data["usable_host_count"] == 14
+
+
 async def test_rag_mode_skips_tools_but_keeps_approval_flag_out(monkeypatch):
     async with agent_harness(monkeypatch, [("r1", "重建第 4 章索引并计算 10.0.0.0/26", "rag")]) as factory:
         await agent.execute_run("r1")

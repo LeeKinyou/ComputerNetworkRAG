@@ -202,6 +202,20 @@ class RunStep(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
 
+class StudyNote(Base):
+    """学习笔记：从问答沉淀的个人笔记，按 user_key 隔离。"""
+
+    __tablename__ = "study_notes"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    course_id: Mapped[str] = mapped_column(String(36), index=True)
+    user_key: Mapped[str] = mapped_column(String(64), default="demo_user", index=True)
+    run_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    title: Mapped[str] = mapped_column(String(200))
+    content: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
 class Question(Base):
     """课程题库：单选与判断，答案与解析只在提交后返回。"""
 

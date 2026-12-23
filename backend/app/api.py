@@ -60,6 +60,7 @@ from app.models import (
     Question,
     Run,
     RunStep,
+    StudyNote,
     Submission,
     SubmissionItem,
     User,
@@ -796,14 +797,19 @@ async def list_sessions(
     sessions = (await session.execute(query)).scalars().all()
     items = []
     for item in sessions:
-        last_run = await session.scalar(
-            select(Run).where(Run.session_id == item.id).order_by(Run.created_at.desc()).limit(1)
-        )
+        session_runs = (
+            await session.execute(
+                select(Run).where(Run.session_id == item.id).order_by(Run.created_at.desc())
+            )
+        ).scalars().all()
+        last_run = session_runs[0] if session_runs else None
         items.append(
             {
                 "id": item.id,
                 "course_id": item.course_id,
                 "title": item.title,
+                "created_at": iso(item.created_at),
+                "run_count": len(session_runs),
                 "last_run": {
                     "run_id": last_run.id,
                     "question": last_run.question,
@@ -816,6 +822,151 @@ async def list_sessions(
             }
         )
     return {"items": items}
+
+
+@router.get("/chat-sessions/{session_id}/runs")
+async def list_session_runs(
+    session_id: str,
+    session: SessionDep,
+    user_key: str = Depends(scoped_user_key),
+) -> dict:
+    """返回同一会话下的全部运行轮次与轨迹步骤，支持问答页多轮上下文回放。"""
+    chat = await session.get(ChatSession, session_id)
+    _require_owner(chat, user_key, "会话不存在")
+    runs = (
+        await session.execute(
+            select(Run).where(Run.session_id == session_id).order_by(Run.created_at.asc())
+        )
+    ).scalars().all()
+    run_ids = [run.id for run in runs]
+    steps_by_run: dict[str, list[dict]] = {}
+    if run_ids:
+        steps = (
+            await session.execute(
+                select(RunStep)
+                .where(RunStep.run_id.in_(run_ids))
+                .order_by(RunStep.run_id, RunStep.seq.asc())
+            )
+        ).scalars().all()
+        for step in steps:
+            steps_by_run.setdefault(step.run_id, []).append(
+                {"seq": step.seq, "type": step.type, "payload": step.payload}
+            )
+    return {
+        "session_id": session_id,
+        "title": chat.title,
+        "items": [
+            {
+                "run_id": run.id,
+                "session_id": run.session_id,
+                "mode": run.mode,
+                "status": run.status,
+                "question": run.question,
+                "answer_markdown": run.answer_markdown,
+                "citations": run.citations or [],
+                "cards": run.cards or [],
+                "pending_input": run.pending_input,
+                "error_code": run.error_code,
+                "latest_seq": run.latest_seq,
+                "created_at": iso(run.created_at),
+                "steps": steps_by_run.get(run.id, []),
+            }
+            for run in runs
+        ],
+    }
+
+
+class NoteCreate(BaseModel):
+    course_id: str = COURSE_ID
+    title: str = Field(min_length=1, max_length=200)
+    content: str = Field(min_length=1, max_length=20000)
+    run_id: str | None = Field(default=None, max_length=36)
+    user_key: str | None = Field(default=None, max_length=64)
+
+
+@router.get("/notes")
+async def list_notes(
+    session: SessionDep,
+    course_id: str = COURSE_ID,
+    user_key: str = Depends(scoped_user_key),
+) -> dict:
+    rows = (
+        await session.execute(
+            select(StudyNote)
+            .where(StudyNote.course_id == course_id, StudyNote.user_key == user_key)
+            .order_by(StudyNote.created_at.desc())
+        )
+    ).scalars().all()
+    return {
+        "items": [
+            {
+                "id": row.id,
+                "course_id": row.course_id,
+                "run_id": row.run_id,
+                "title": row.title,
+                "content": row.content,
+                "created_at": iso(row.created_at),
+            }
+            for row in rows
+        ]
+    }
+
+
+@router.post("/notes", status_code=201)
+async def create_note(payload: NoteCreate, request: Request, session: SessionDep) -> dict:
+    user_key = ensure_owner(current_account(request), payload.user_key)
+    if payload.run_id:
+        existing = (
+            await session.execute(
+                select(StudyNote).where(
+                    StudyNote.user_key == user_key,
+                    StudyNote.run_id == payload.run_id,
+                )
+            )
+        ).scalars().first()
+        if existing is not None:
+            existing.title = payload.title.strip()
+            existing.content = payload.content.strip()
+            await session.commit()
+            return {
+                "id": existing.id,
+                "course_id": existing.course_id,
+                "run_id": existing.run_id,
+                "title": existing.title,
+                "content": existing.content,
+                "created_at": iso(existing.created_at),
+            }
+    note = StudyNote(
+        id=new_id(),
+        course_id=payload.course_id,
+        user_key=user_key,
+        run_id=payload.run_id,
+        title=payload.title.strip(),
+        content=payload.content.strip(),
+    )
+    session.add(note)
+    await session.commit()
+    return {
+        "id": note.id,
+        "course_id": note.course_id,
+        "run_id": note.run_id,
+        "title": note.title,
+        "content": note.content,
+        "created_at": iso(note.created_at),
+    }
+
+
+@router.delete("/notes/{note_id}", status_code=204)
+async def delete_note(
+    note_id: str,
+    session: SessionDep,
+    user_key: str = Depends(scoped_user_key),
+) -> Response:
+    note = await session.get(StudyNote, note_id)
+    _require_owner(note, user_key, "笔记不存在")
+    await session.delete(note)
+    await session.commit()
+    return Response(status_code=204)
 
 
 @router.get("/chat-sessions/{session_id}/messages")

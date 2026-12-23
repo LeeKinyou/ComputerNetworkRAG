@@ -372,3 +372,64 @@ async def test_attempts_are_scoped_by_user(stub_agent):
         assert mine.json()["total"] == 0
         theirs = await client.get("/api/v2/practice/stats", params={"user_key": "stu_lin"})
         assert theirs.json()["total"] == 1
+
+
+async def test_list_session_runs_returns_all_turns_and_enforces_owner(stub_agent):
+    async with api_harness() as (client, factory):
+        async with factory() as session:
+            session.add(ChatSession(id="s_multi", course_id=COURSE_ID, title="子网追问", user_key="demo_user"))
+            session.add_all(
+                [
+                    Run(id="r_1", session_id="s_multi", course_id=COURSE_ID, user_key="demo_user",
+                        question="计算 192.168.10.137/27", mode="agent", status="completed",
+                        answer_markdown="第一轮答案"),
+                    Run(id="r_2", session_id="s_multi", course_id=COURSE_ID, user_key="demo_user",
+                        question="换成 /28 呢", mode="agent", status="completed",
+                        answer_markdown="第二轮答案"),
+                ]
+            )
+            await session.commit()
+
+        ok = await client.get("/api/v2/chat-sessions/s_multi/runs", params={"user_key": "demo_user"})
+        assert ok.status_code == 200
+        body = ok.json()
+        assert body["session_id"] == "s_multi"
+        assert [item["run_id"] for item in body["items"]] == ["r_1", "r_2"]
+        assert body["items"][1]["answer_markdown"] == "第二轮答案"
+
+        forbidden = await client.get("/api/v2/chat-sessions/s_multi/runs", params={"user_key": "stu_lin"})
+        assert forbidden.status_code == 404
+
+
+async def test_notes_crud_is_idempotent_by_run_and_user_scoped(stub_agent):
+    async with api_harness() as (client, factory):
+        await seed_course(factory)
+        created = await client.post(
+            "/api/v2/notes",
+            json={"title": "TCP 三次握手", "content": "确认双向通道与同步序号", "run_id": "run_1", "user_key": "demo_user"},
+        )
+        assert created.status_code == 201
+        note_id = created.json()["id"]
+
+        # 同 run_id 重复保存幂等更新，不产生重复笔记
+        updated = await client.post(
+            "/api/v2/notes",
+            json={"title": "TCP 三次握手（更新）", "content": "完整笔记正文", "run_id": "run_1", "user_key": "demo_user"},
+        )
+        assert updated.status_code == 201
+        assert updated.json()["id"] == note_id
+
+        mine = await client.get("/api/v2/notes", params={"user_key": "demo_user"})
+        assert mine.status_code == 200
+        assert len(mine.json()["items"]) == 1
+        assert mine.json()["items"][0]["title"] == "TCP 三次握手（更新）"
+
+        # 其他学生看不到也删不掉
+        other = await client.get("/api/v2/notes", params={"user_key": "stu_lin"})
+        assert other.json()["items"] == []
+        del_other = await client.delete(f"/api/v2/notes/{note_id}", params={"user_key": "stu_lin"})
+        assert del_other.status_code == 404
+
+        deleted = await client.delete(f"/api/v2/notes/{note_id}", params={"user_key": "demo_user"})
+        assert deleted.status_code == 204
+        assert (await client.get("/api/v2/notes", params={"user_key": "demo_user"})).json()["items"] == []

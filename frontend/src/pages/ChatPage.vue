@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import MarkdownIt from 'markdown-it'
 import {
@@ -10,52 +10,108 @@ import {
   ChevronDown,
   Circle,
   Copy,
+  Download,
   Eye,
   FileText,
   ListChecks,
   Package,
+  PenLine,
   Plus,
   Quote,
+  RefreshCw,
   Search,
   ShieldAlert,
   Sparkles,
   StickyNote,
   Wrench,
   X,
-  Zap,
 } from 'lucide-vue-next'
-import type { Artifact, SourceRef, Task } from '@/mock/workbench'
-import { artifactLabel, tasks as seedTasks } from '@/mock/workbench'
+import type { Artifact, CalcCard, PendingApproval, PlanItem, SourceRef, TaskStatus, TaskStep } from '@/mock/workbench'
+import { artifactLabel } from '@/mock/workbench'
 import {
   ApiError,
   api,
   streamRunEvents,
   type Card,
+  type DocumentSummary,
   type Evidence,
-  type RunDetail,
   type RunEventPayload,
+  type SessionRunDto,
   type SessionSummary,
+  type StudyNoteDto,
 } from '@/api/client'
 import { useStudent } from '@/composables/useStudent'
 
+interface ChatTurn {
+  id: string
+  question: string
+  mode: 'rag' | 'agent'
+  status: TaskStatus
+  createdAt: string
+  plan: PlanItem[]
+  steps: TaskStep[]
+  artifacts: Artifact[]
+  sources: SourceRef[]
+  answer: string
+  streaming: string
+  calc?: CalcCard
+  pending?: PendingApproval | null
+  lastSeq?: number
+}
+
+interface ChatThread {
+  id: string
+  title: string
+  mode: 'rag' | 'agent'
+  status: TaskStatus
+  createdAt: string
+  group: '今天' | '本周' | '更早'
+  runCount: number
+  turns: ChatTurn[]
+  loaded: boolean
+}
+
+interface RefOption {
+  kind: 'concept' | 'document'
+  id: string
+  label: string
+  chapterId?: string | null
+  insertText: string
+}
+
+const COURSE_ID = 'course_cn'
 const route = useRoute()
 const router = useRouter()
 const { currentKey } = useStudent()
-const localTasks = ref<Task[]>(JSON.parse(JSON.stringify(seedTasks)))
-const selectedId = ref<string>(seedTasks[0].id)
-const draft = ref(false)
+
+const threads = ref<ChatThread[]>([])
+const selectedId = ref('')
+const activeTurnId = ref('')
+const draft = ref(true)
+const loadingSessions = ref(false)
+const loadError = ref('')
 const input = ref(typeof route.query.q === 'string' ? route.query.q : '')
+const textareaRef = ref<HTMLTextAreaElement | null>(null)
+const threadScrollRef = ref<HTMLDivElement | null>(null)
+
 const tab = ref<'plan' | 'artifact' | 'source'>('plan')
-const stepsOpen = ref(false)
-const prefix = ref(27)
+const stepsOpenByTurn = reactive<Record<string, boolean>>({})
+const prefixByTurn = reactive<Record<string, number>>({})
 const toast = ref('')
-const savedIds = ref<string[]>([])
+const savedRunIds = ref<Set<string>>(new Set())
+const savingRunId = ref('')
 const mode = ref<'rag' | 'agent'>(route.query.mode === 'rag' ? 'rag' : 'agent')
-const sessions = ref<SessionSummary[]>([])
 const streaming = ref(false)
-const demoIds = new Set(seedTasks.map((item) => item.id))
+
+/** 真实课程元数据：用于章节归属展示、「去练相关题」匹配与 `@` 引用选择器。 */
+const chapterTitles = ref<Record<string, string>>({})
+const docChapterMap = ref<Record<string, string | null>>({})
+const conceptIndex = ref<{ id: string; name: string; chapterId: string | null }[]>([])
+const refOptions = ref<RefOption[]>([])
+const refPickerOpen = ref(false)
+const refKeyword = ref('')
+
 const markdown = new MarkdownIt({ html: false, linkify: true, breaks: true })
-const renderedAnswer = computed(() => markdown.render(activeTask.value?.answer ?? ''))
 const tabs = [
   { key: 'plan' as const, label: '计划', icon: ListChecks },
   { key: 'artifact' as const, label: '产物', icon: Package },
@@ -75,119 +131,307 @@ function openDetail(key: 'plan' | 'artifact' | 'source' = tab.value) {
 }
 
 const groups = computed(() => {
-  const map = new Map<string, Task[]>()
-  for (const t of localTasks.value) {
-    const list = map.get(t.group) ?? []
-    list.push(t)
-    map.set(t.group, list)
+  const order: ('今天' | '本周' | '更早')[] = ['今天', '本周', '更早']
+  const map = new Map<string, ChatThread[]>()
+  for (const label of order) map.set(label, [])
+  for (const t of threads.value) {
+    map.get(t.group)?.push(t)
   }
-  return [...map.entries()]
+  return order
+    .map((label) => [label, map.get(label) ?? []] as const)
+    .filter(([, list]) => list.length > 0)
 })
 
-const activeTask = computed(() => localTasks.value.find((t) => t.id === selectedId.value) ?? null)
-const totalMs = computed(() => activeTask.value?.steps.reduce((s, x) => s + (x.ms ?? 0), 0) ?? 0)
-const toolCount = computed(
-  () => activeTask.value?.steps.filter((s) => s.kind === 'action').length ?? 0,
-)
-const hasCalc = computed(
-  () =>
-    Boolean(activeTask.value?.calc) ||
-    (activeTask.value?.artifacts.some((a) => a.kind === 'calc') ?? false),
-)
-const docCount = computed(
-  () => new Set((activeTask.value?.sources ?? []).map((item) => item.doc)).size,
-)
+const activeThread = computed(() => threads.value.find((t) => t.id === selectedId.value) ?? null)
+
+const activeTurn = computed<ChatTurn | null>(() => {
+  const thread = activeThread.value
+  if (!thread || !thread.turns.length) return null
+  return thread.turns.find((item) => item.id === activeTurnId.value) ?? thread.turns[thread.turns.length - 1]
+})
+
+const totalMs = computed(() => activeTurn.value?.steps.reduce((sum, step) => sum + (step.ms ?? 0), 0) ?? 0)
+const docCount = computed(() => new Set((activeTurn.value?.sources ?? []).map((item) => item.doc)).size)
+
+const activeChapterLabel = computed(() => {
+  const turn = activeTurn.value
+  if (!turn) return ''
+  for (const source of turn.sources) {
+    if (!source.documentId) continue
+    const chapterId = docChapterMap.value[source.documentId]
+    if (chapterId && chapterTitles.value[chapterId]) return chapterTitles.value[chapterId]
+  }
+  return ''
+})
+
+const filteredRefs = computed(() => {
+  const q = refKeyword.value.trim().toLowerCase()
+  const list = q
+    ? refOptions.value.filter((item) => item.label.toLowerCase().includes(q))
+    : refOptions.value
+  return list.slice(0, 10)
+})
+
+function renderMd(text: string): string {
+  return markdown.render(text || '')
+}
+
+function turnTotalMs(turn: ChatTurn): number {
+  return turn.steps.reduce((sum, step) => sum + (step.ms ?? 0), 0)
+}
+
+function turnToolCount(turn: ChatTurn): number {
+  return turn.steps.filter((step) => step.kind === 'action').length
+}
 
 function ipToInt(ip: string): number {
   return ip.split('.').reduce((acc, part) => ((acc << 8) + Number(part)) >>> 0, 0) >>> 0
 }
+
 function intToIp(n: number): string {
   return [24, 16, 8, 0].map((shift) => (n >>> shift) & 255).join('.')
 }
-const calc = computed(() => {
-  const ip = ipToInt(activeTask.value?.calc?.ip ?? '192.168.10.137')
-  const mask = prefix.value >= 32 ? 0xffffffff : ((0xffffffff << (32 - prefix.value)) >>> 0)
+
+function calcPrefix(turn: ChatTurn): number {
+  return prefixByTurn[turn.id] ?? turn.calc?.prefix ?? 27
+}
+
+function setCalcPrefix(turn: ChatTurn, nextPrefix: number) {
+  prefixByTurn[turn.id] = Math.min(30, Math.max(8, nextPrefix))
+}
+
+function calcOf(turn: ChatTurn) {
+  const p = calcPrefix(turn)
+  const ipStr = turn.calc?.ip ?? '192.168.10.137'
+  const ip = ipToInt(ipStr)
+  const mask = p >= 32 ? 0xffffffff : (0xffffffff << (32 - p)) >>> 0
   const network = (ip & mask) >>> 0
   const broadcast = (network | (~mask >>> 0)) >>> 0
-  const size = 2 ** (32 - prefix.value)
-  const usable = prefix.value >= 31 ? 0 : Math.max(size - 2, 0)
+  const size = 2 ** (32 - p)
+  const usable = p === 31 ? 2 : p === 32 ? 1 : Math.max(size - 2, 0)
   return {
+    ip: ipStr,
+    prefix: p,
     network: intToIp(network),
-    broadcast: intToIp(broadcast),
-    first: intToIp(network + 1),
-    last: intToIp(broadcast - 1),
+    broadcast: p >= 31 ? '无广播地址' : intToIp(broadcast),
+    first: p >= 31 ? intToIp(network) : intToIp((network + 1) >>> 0),
+    last: p === 32 ? intToIp(network) : p === 31 ? intToIp(broadcast) : intToIp((broadcast - 1) >>> 0),
     usable,
     block: size,
-    base: prefix.value,
   }
-})
+}
 
-const blocks = computed(() => {
-  const size = 2 ** (32 - prefix.value)
-  const start = Math.floor(ipToInt(activeTask.value?.calc?.ip ?? '192.168.10.137') / size) * size
+function blocksOf(turn: ChatTurn) {
+  const info = calcOf(turn)
+  if (info.prefix < 24 || info.prefix > 30) return []
+  const size = 2 ** (32 - info.prefix)
+  const start = Math.floor(ipToInt(info.ip) / size) * size
   return Array.from({ length: 4 }, (_, i) => {
-    const addr = start + i * size
-    return { label: intToIp(addr >>> 0).split('.').pop() ?? '0', active: i === 0 }
+    const addr = (start + i * size) >>> 0
+    return { label: intToIp(addr).split('.').pop() ?? '0', active: i === 0 }
   })
-})
-
-watch(selectedId, () => {
-  stepsOpen.value = false
-  prefix.value = activeTask.value?.calc?.prefix ?? 27
-  mode.value = activeTask.value?.mode ?? 'agent'
-  tab.value = 'plan'
-})
+}
 
 function notify(text: string) {
   toast.value = text
   window.setTimeout(() => {
     if (toast.value === text) toast.value = ''
-  }, 2200)
+  }, 2400)
+}
+
+function autoResize() {
+  const el = textareaRef.value
+  if (!el) return
+  el.style.height = 'auto'
+  el.style.height = `${Math.min(el.scrollHeight, 140)}px`
+}
+
+watch(input, () => {
+  void nextTick(autoResize)
+})
+
+function scrollToBottom() {
+  void nextTick(() => {
+    const el = threadScrollRef.value
+    if (el) el.scrollTop = el.scrollHeight
+  })
 }
 
 function newTask() {
   mobilePanel.value = ''
+  refPickerOpen.value = false
   draft.value = true
   selectedId.value = ''
+  activeTurnId.value = ''
   input.value = ''
-}
-
-function saveNote() {
-  if (!activeTask.value) return
-  if (savedIds.value.includes(activeTask.value.id)) return
-  savedIds.value.push(activeTask.value.id)
-  activeTask.value.artifacts.push({
-    id: `art_note_${Date.now()}`,
-    kind: 'note',
-    title: '子网划分速记（自动归档）',
-    summary: `前缀 /${prefix.value} · 网络地址 ${calc.value.network} · 可用 ${calc.value.usable} 个`,
-    meta: '来自本次任务',
-    taskId: activeTask.value.id,
-    createdAt: '刚刚',
+  void nextTick(() => {
+    autoResize()
+    textareaRef.value?.focus()
   })
-  tab.value = 'artifact'
-  notify('已存为笔记，可在「我的」查看')
 }
 
-function makeQuiz() {
-  if (!activeTask.value) return
-  activeTask.value.artifacts.push({
-    id: `art_quiz_${Date.now()}`,
-    kind: 'quiz',
-    title: '子网划分练习（3 题）',
-    summary: '由本次任务生成，覆盖 /27 与 /28 的地址块计算',
-    taskId: activeTask.value.id,
-    createdAt: '刚刚',
-  })
-  tab.value = 'artifact'
-  notify('已生成 3 道练习')
+async function loadCourseMeta() {
+  try {
+    const [chaptersRes, docsRes, graphRes] = await Promise.all([
+      api.get<{ items: { id: string; title: string }[] }>(`/courses/${COURSE_ID}/chapters`),
+      api.get<{ items: DocumentSummary[] }>(`/courses/${COURSE_ID}/documents`),
+      api.get<{ nodes: { id: string; name: string; chapter_id?: string | null; source?: string }[] }>(
+        `/courses/${COURSE_ID}/graph`,
+      ),
+    ])
+    const chMap: Record<string, string> = {}
+    for (const ch of chaptersRes.items ?? []) chMap[ch.id] = ch.title
+    chapterTitles.value = chMap
+
+    const dMap: Record<string, string | null> = {}
+    const options: RefOption[] = []
+    for (const doc of docsRes.items ?? []) {
+      dMap[doc.id] = doc.chapter_id
+      options.push({
+        kind: 'document',
+        id: doc.id,
+        label: doc.title,
+        chapterId: doc.chapter_id,
+        insertText: `《${doc.title}》`,
+      })
+    }
+    docChapterMap.value = dMap
+
+    const concepts: { id: string; name: string; chapterId: string | null }[] = []
+    for (const node of graphRes.nodes ?? []) {
+      if (node.source !== 'document') {
+        concepts.push({ id: node.id, name: node.name, chapterId: node.chapter_id ?? null })
+      }
+      options.push({
+        kind: 'concept',
+        id: node.id,
+        label: node.name,
+        chapterId: node.chapter_id ?? null,
+        insertText: `「${node.name}」`,
+      })
+    }
+    conceptIndex.value = concepts
+    refOptions.value = options
+  } catch {
+    // 课程元信息只用于辅助展示与快捷引用，失败不影响主问答流程
+  }
 }
 
-function copyAnswer() {
-  const text = activeTask.value?.answer ?? ''
-  if (!text) return
-  navigator.clipboard?.writeText(text)
+function toggleRefPicker() {
+  refPickerOpen.value = !refPickerOpen.value
+  if (refPickerOpen.value) {
+    refKeyword.value = ''
+    if (!refOptions.value.length) void loadCourseMeta()
+  }
+}
+
+function insertRef(option: RefOption) {
+  const spacer = input.value && !input.value.endsWith(' ') ? ' ' : ''
+  input.value = `${input.value}${spacer}${option.insertText} `
+  refPickerOpen.value = false
+  void nextTick(() => textareaRef.value?.focus())
+}
+
+async function loadSavedNotes() {
+  try {
+    const q = currentKey.value ? `&user_key=${currentKey.value}` : ''
+    const res = await api.get<{ items: StudyNoteDto[] }>(`/notes?course_id=${COURSE_ID}${q}`)
+    savedRunIds.value = new Set(
+      (res.items ?? []).map((note) => note.run_id).filter((id): id is string => Boolean(id)),
+    )
+  } catch {
+    savedRunIds.value = new Set()
+  }
+}
+
+async function saveNote(turn: ChatTurn) {
+  if (!turn.answer.trim() || savingRunId.value === turn.id) return
+  savingRunId.value = turn.id
+  try {
+    await api.post<StudyNoteDto>('/notes', {
+      course_id: COURSE_ID,
+      run_id: turn.id,
+      title: turn.question.slice(0, 80),
+      content: turn.answer,
+      user_key: currentKey.value || undefined,
+    })
+    const next = new Set(savedRunIds.value)
+    next.add(turn.id)
+    savedRunIds.value = next
+    if (!turn.artifacts.some((item) => item.kind === 'note')) {
+      turn.artifacts.push({
+        id: `art_note_${turn.id}`,
+        kind: 'note',
+        title: turn.question.length > 24 ? `${turn.question.slice(0, 24)}…` : turn.question,
+        summary: turn.answer.replace(/\s+/g, ' ').slice(0, 72),
+        meta: '已保存到我的笔记',
+        taskId: turn.id,
+        createdAt: '刚刚',
+      })
+    }
+    tab.value = 'artifact'
+    notify('已保存到「我的 · 我的笔记」')
+  } catch (error) {
+    notify(error instanceof ApiError ? error.message : '保存笔记失败，请稍后重试')
+  } finally {
+    savingRunId.value = ''
+  }
+}
+
+function practiceRelated(turn: ChatTurn) {
+  const text = `${turn.question} ${turn.answer}`.toLowerCase()
+  const matchedConcept = conceptIndex.value.find(
+    (item) => item.name.length >= 2 && text.includes(item.name.toLowerCase()),
+  )
+  if (matchedConcept) {
+    void router.push({ path: '/practice', query: { concept: matchedConcept.id } })
+    return
+  }
+  for (const source of turn.sources) {
+    if (!source.documentId) continue
+    const chapterId = docChapterMap.value[source.documentId]
+    if (chapterId) {
+      void router.push({ path: '/practice', query: { chapter: chapterId } })
+      return
+    }
+  }
+  void router.push('/practice')
+}
+
+function copyAnswer(turn: ChatTurn) {
+  if (!turn.answer) return
+  void navigator.clipboard?.writeText(turn.answer)
   notify('已复制回答')
+}
+
+function exportArtifact(artifact: Artifact) {
+  const turn = activeTurn.value
+  if (!turn) return
+  const lines = [
+    `# ${artifact.title}`,
+    '',
+    `> 问题：${turn.question}`,
+    '',
+    turn.answer || artifact.summary,
+  ]
+  if (turn.calc) {
+    const info = calcOf(turn)
+    lines.push(
+      '',
+      '## 子网计算参数',
+      `- 地址与前缀：${info.ip}/${info.prefix}`,
+      `- 网络地址：${info.network}`,
+      `- 广播地址：${info.broadcast}`,
+      `- 可用主机范围：${info.first} – ${info.last}（${info.usable} 个，块大小 ${info.block}）`,
+    )
+  }
+  const blob = new Blob([lines.join('\n')], { type: 'text/markdown;charset=utf-8' })
+  const link = document.createElement('a')
+  link.href = URL.createObjectURL(blob)
+  link.download = `${artifact.title.replace(/[\\/:*?"<>|]/g, '_')}.md`
+  link.click()
+  URL.revokeObjectURL(link.href)
+  notify('已导出 Markdown')
 }
 
 function send() {
@@ -196,30 +440,64 @@ function send() {
   void ask(text)
 }
 
-/** Esc 收起移动端抽屉 / 底部面板 */
+function onTextareaKeydown(event: KeyboardEvent) {
+  if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+    event.preventDefault()
+    send()
+  }
+}
+
+/** Esc 收起移动端抽屉 / 引用选择器 */
 function onKeydown(event: KeyboardEvent) {
-  if (event.key === 'Escape' && mobilePanel.value) mobilePanel.value = ''
+  if (event.key === 'Escape') {
+    if (refPickerOpen.value) refPickerOpen.value = false
+    else if (mobilePanel.value) mobilePanel.value = ''
+  }
+}
+
+function applyQueryQuestion() {
+  const q = typeof route.query.q === 'string' ? route.query.q.trim() : ''
+  if (!q) return
+  draft.value = true
+  selectedId.value = ''
+  activeTurnId.value = ''
+  input.value = q
+  if (route.query.mode === 'rag' || route.query.mode === 'agent') {
+    mode.value = route.query.mode
+  }
+  void nextTick(() => {
+    autoResize()
+    textareaRef.value?.focus()
+  })
 }
 
 onMounted(() => {
+  void loadCourseMeta()
+  void loadSavedNotes()
   void loadSessions()
   window.addEventListener('keydown', onKeydown)
 })
 
 onUnmounted(() => window.removeEventListener('keydown', onKeydown))
 
+watch(
+  () => route.query.q,
+  () => applyQueryQuestion(),
+)
+
 watch(currentKey, () => {
-  sessions.value = []
-  localTasks.value = JSON.parse(JSON.stringify(seedTasks))
+  threads.value = []
   selectedId.value = ''
+  activeTurnId.value = ''
   draft.value = true
+  void loadSavedNotes()
   void loadSessions()
 })
 
-function statusOf(raw: string): Task['status'] {
+function statusOf(raw: string): TaskStatus {
   if (raw === 'waiting_user') return 'waiting_approval'
   if (raw === 'queued' || raw === 'running') return 'running'
-  if (raw === 'failed' || raw === 'cancelled') return raw === 'failed' ? 'failed' : 'done'
+  if (raw === 'failed') return 'failed'
   return 'done'
 }
 
@@ -233,112 +511,176 @@ function timeOf(value: string): string {
   return `${date.getMonth() + 1}/${date.getDate()}`
 }
 
-function taskFromSession(item: SessionSummary): Task | null {
+function groupOf(value: string): '今天' | '本周' | '更早' {
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return '今天'
+  const now = new Date()
+  if (date.toDateString() === now.toDateString()) return '今天'
+  const diffDays = (now.getTime() - date.getTime()) / 86400000
+  return diffDays < 7 ? '本周' : '更早'
+}
+
+function threadFromSession(item: SessionSummary): ChatThread | null {
   const run = item.last_run
   if (!run) return null
   return {
-    id: run.run_id,
+    id: item.id,
     title: item.title || run.question.slice(0, 24),
-    question: run.question,
-    course: '计算机网络',
-    chapter: '第 4 章 · 网络层',
     mode: run.mode === 'rag' ? 'rag' : 'agent',
     status: statusOf(run.status),
     createdAt: timeOf(run.created_at),
-    group: '今天',
-    plan: [],
-    steps: [],
-    artifacts: [],
-    sources: [],
-    answer: '',
+    group: groupOf(run.created_at),
+    runCount: item.run_count ?? 1,
+    turns: [],
+    loaded: false,
   }
 }
 
 async function loadSessions() {
+  loadingSessions.value = true
+  loadError.value = ''
+  const hasIncomingQuery = typeof route.query.q === 'string' && Boolean(route.query.q.trim())
   try {
+    const q = currentKey.value ? `&user_key=${currentKey.value}` : ''
     const result = await api.get<{ items: SessionSummary[] }>(
-      `/chat-sessions?course_id=course_cn&user_key=${currentKey.value}`,
+      `/chat-sessions?course_id=${COURSE_ID}${q}`,
     )
-    sessions.value = result.items
-    const real = result.items
-      .map(taskFromSession)
-      .filter((item): item is Task => item !== null)
-    // 后端可用时只展示本人的真实会话，避免演示任务被误认为别人的历史
-    localTasks.value = real
+    const real = (result.items ?? [])
+      .map(threadFromSession)
+      .filter((item): item is ChatThread => item !== null)
+    threads.value = real
+
+    // 从图谱/错题本/练习页带问题跳过来时停在新建草稿态，不覆盖成旧会话
+    if (hasIncomingQuery) {
+      applyQueryQuestion()
+      return
+    }
     if (!real.length) {
       selectedId.value = ''
+      activeTurnId.value = ''
       draft.value = true
       return
     }
-    if (!selectedId.value || localTasks.value.every((item) => item.id !== selectedId.value)) {
+    if (!selectedId.value || threads.value.every((item) => item.id !== selectedId.value)) {
       selectedId.value = real[0].id
     }
-    const current = localTasks.value.find((item) => item.id === selectedId.value)
-    if (current) void openTask(current)
+    const target = threads.value.find((item) => item.id === selectedId.value)
+    if (target) await openThread(target)
   } catch {
-    // 后端未启动时保留演示任务，页面仍然可展示
+    threads.value = []
+    selectedId.value = ''
+    activeTurnId.value = ''
+    draft.value = true
+    loadError.value = '会话列表加载失败，请确认后端服务正在运行后重试。'
+  } finally {
+    loadingSessions.value = false
   }
 }
 
-async function openTask(task: Task) {
+function hydrateTurn(dto: SessionRunDto): ChatTurn {
+  const turn = reactive<ChatTurn>({
+    id: dto.run_id,
+    question: dto.question,
+    mode: dto.mode === 'rag' ? 'rag' : 'agent',
+    status: statusOf(dto.status),
+    createdAt: timeOf(dto.created_at),
+    plan: [],
+    steps: [],
+    artifacts: [],
+    sources: (dto.citations ?? []).map(toSource),
+    answer: dto.answer_markdown || '',
+    streaming: '',
+    pending: dto.pending_input,
+    lastSeq: dto.latest_seq,
+  })
+  turn.artifacts = (dto.cards ?? []).map((card, index) => toArtifact(card, index, turn))
+  const calcCard = (dto.cards ?? []).find((card) => card.type === 'calculation')
+  if (calcCard?.data) {
+    turn.calc = calcCard.data as unknown as CalcCard
+    prefixByTurn[turn.id] = Number(calcCard.data.prefix ?? 27)
+  }
+  for (const step of dto.steps ?? []) {
+    applyEvent(turn, step.type, step.payload)
+  }
+  if (savedRunIds.value.has(turn.id) && !turn.artifacts.some((item) => item.kind === 'note')) {
+    turn.artifacts.push({
+      id: `art_note_${turn.id}`,
+      kind: 'note',
+      title: turn.question.length > 24 ? `${turn.question.slice(0, 24)}…` : turn.question,
+      summary: turn.answer.replace(/\s+/g, ' ').slice(0, 72),
+      meta: '已保存到我的笔记',
+      taskId: turn.id,
+      createdAt: turn.createdAt,
+    })
+  }
+  return turn
+}
+
+async function openThread(thread: ChatThread) {
   mobilePanel.value = ''
   draft.value = false
-  selectedId.value = task.id
-  if (demoIds.has(task.id)) return
+  selectedId.value = thread.id
+  mode.value = thread.mode
+  tab.value = 'plan'
   try {
-    const detail = await api.get<RunDetail>(`/runs/${task.id}?user_key=${currentKey.value}`)
-    task.answer = detail.answer_markdown || task.answer
-    task.status = statusOf(detail.status)
-    task.pending = detail.pending_input
-    task.sources = (detail.citations ?? []).map(toSource)
-    task.artifacts = (detail.cards ?? []).map((card, index) => toArtifact(card, index, task))
-    const calcCard = (detail.cards ?? []).find((card) => card.type === 'calculation')
-    if (calcCard?.data) {
-      task.calc = calcCard.data as unknown as Task['calc']
-      prefix.value = Number(calcCard.data.prefix ?? prefix.value)
-    }
-    const history = await api.get<{ items: { type: string; payload: RunEventPayload }[] }>(
-      `/runs/${task.id}/steps?user_key=${currentKey.value}`,
+    const q = currentKey.value ? `?user_key=${currentKey.value}` : ''
+    const result = await api.get<{ items: SessionRunDto[] }>(
+      `/chat-sessions/${thread.id}/runs${q}`,
     )
-    task.steps = []
-    for (const entry of history.items) applyEvent(task, entry.type, entry.payload)
+    thread.turns = (result.items ?? []).map(hydrateTurn)
+    thread.runCount = thread.turns.length
+    thread.loaded = true
+    const last = thread.turns[thread.turns.length - 1]
+    if (last) {
+      thread.status = last.status
+      activeTurnId.value = last.id
+    }
+    scrollToBottom()
   } catch {
-    notify('这次运行的历史没能加载')
+    notify('这次任务的对话记录没能加载')
   }
 }
 
 async function ask(text: string) {
-  let sessionId = sessions.value[0]?.id
-  try {
-    if (!sessionId) {
-      const created = await api.post<{ id: string }>('/chat-sessions', {
-        course_id: 'course_cn',
-        title: '课程问答',
-        user_key: currentKey.value,
+  refPickerOpen.value = false
+  const isNewSession = draft.value || !activeThread.value
+  let thread = activeThread.value
+
+  if (isNewSession) {
+    try {
+      const created = await api.post<{ id: string; title: string }>('/chat-sessions', {
+        course_id: COURSE_ID,
+        title: text.length > 26 ? `${text.slice(0, 26)}…` : text,
+        user_key: currentKey.value || undefined,
       })
-      sessionId = created.id
-      sessions.value.unshift({
-        id: sessionId,
-        course_id: 'course_cn',
-        title: '课程问答',
-        last_run: null,
+      thread = reactive<ChatThread>({
+        id: created.id,
+        title: created.title,
+        mode: mode.value,
+        status: 'running',
+        createdAt: '刚刚',
+        group: '今天',
+        runCount: 0,
+        turns: [],
+        loaded: true,
       })
+      threads.value.unshift(thread)
+      selectedId.value = thread.id
+      draft.value = false
+    } catch {
+      notify('后端未连接，请先确认服务在运行')
+      return
     }
-  } catch {
-    notify('后端未连接，请先确认服务在运行')
-    return
   }
 
-  const task = reactive<Task>({
+  if (!thread) return
+
+  const turn = reactive<ChatTurn>({
     id: `pending_${Date.now()}`,
-    title: text.length > 26 ? `${text.slice(0, 26)}…` : text,
     question: text,
-    course: '计算机网络',
-    chapter: '第 4 章 · 网络层',
     mode: mode.value,
     status: 'running',
     createdAt: '刚刚',
-    group: '今天',
     plan: [],
     steps: [],
     artifacts: [],
@@ -346,39 +688,47 @@ async function ask(text: string) {
     answer: '',
     streaming: '',
   })
-  localTasks.value.unshift(task)
-  selectedId.value = task.id
-  draft.value = false
+  thread.turns.push(turn)
+  thread.runCount = thread.turns.length
+  thread.status = 'running'
+  thread.mode = mode.value
+  thread.createdAt = '刚刚'
+  activeTurnId.value = turn.id
   input.value = ''
   streaming.value = true
+  scrollToBottom()
 
   try {
     const accepted = await api.post<{ run_id: string }>(
-      `/chat-sessions/${sessionId}/runs`,
-      { message: text, mode: mode.value, user_key: currentKey.value },
+      `/chat-sessions/${thread.id}/runs`,
+      { message: text, mode: mode.value, user_key: currentKey.value || undefined },
     )
-    task.id = accepted.run_id
-    selectedId.value = accepted.run_id
-    await follow(task, accepted.run_id, 0)
+    turn.id = accepted.run_id
+    activeTurnId.value = accepted.run_id
+    await follow(thread, turn, accepted.run_id, 0)
   } catch (error) {
-    task.status = 'failed'
-    task.answer = error instanceof ApiError ? error.message : '提问失败，请稍后重试'
+    turn.status = 'failed'
+    thread.status = 'failed'
+    turn.answer = error instanceof ApiError ? error.message : '提问失败，请稍后重试'
   } finally {
     streaming.value = false
+    scrollToBottom()
   }
 }
 
-async function follow(task: Task, runId: string, afterSeq: number) {
+async function follow(thread: ChatThread, turn: ChatTurn, runId: string, afterSeq: number) {
   const controller = new AbortController()
   try {
     await streamRunEvents(
       runId,
       (type, payload) => {
-        task.lastSeq = payload.seq
-        applyEvent(task, type, payload)
+        turn.lastSeq = payload.seq
+        applyEvent(turn, type, payload)
+        thread.status = turn.status
+        if (type === 'token' || type === 'final') scrollToBottom()
         if (type === 'input.required') controller.abort()
       },
-      { afterSeq, signal: controller.signal, userKey: currentKey.value },
+      { afterSeq, signal: controller.signal, userKey: currentKey.value || undefined },
     )
   } catch (error) {
     if (error instanceof DOMException && error.name === 'AbortError') return
@@ -386,19 +736,21 @@ async function follow(task: Task, runId: string, afterSeq: number) {
   }
 }
 
-async function decide(approved: boolean) {
-  const task = activeTask.value
-  const pending = task?.pending
-  if (!task || !pending || streaming.value) return
+async function decide(turn: ChatTurn, approved: boolean) {
+  const thread = activeThread.value
+  const pending = turn.pending
+  if (!thread || !pending || streaming.value) return
   streaming.value = true
   try {
-    await api.post(`/runs/${task.id}/inputs?user_key=${currentKey.value}`, {
+    const q = currentKey.value ? `?user_key=${currentKey.value}` : ''
+    await api.post(`/runs/${turn.id}/inputs${q}`, {
       input_id: pending.input_id,
       approved,
     })
-    task.pending = null
-    task.status = 'running'
-    await follow(task, task.id, task.lastSeq ?? 0)
+    turn.pending = null
+    turn.status = 'running'
+    thread.status = 'running'
+    await follow(thread, turn, turn.id, turn.lastSeq ?? 0)
   } catch (error) {
     notify(error instanceof ApiError ? error.message : '审批提交失败')
   } finally {
@@ -430,33 +782,32 @@ function locateSource(source: SourceRef) {
     notify(`已定位到 ${source.locator}`)
     return
   }
-  // 走知识库：打开对应文档并高亮这段切片，形成「回答 → 原文」的可追溯链路
   void router.push({
     path: '/documents',
     query: { doc: source.documentId, chunk: source.chunkId },
   })
 }
 
-function toArtifact(card: Card, index: number, task: Task): Artifact {
+function toArtifact(card: Card, index: number, turn: ChatTurn): Artifact {
   const isCalc = card.type === 'calculation'
   const data = card.data ?? {}
   return {
-    id: `art_${task.id}_${index}`,
+    id: `art_${turn.id}_${index}`,
     kind: isCalc ? 'calc' : 'answer',
     title: card.title ?? (isCalc ? '子网计算结果' : '本次回答'),
     summary: isCalc
       ? `网络 ${data.network_address ?? ''} · 可用 ${data.usable_host_count ?? 0} 个主机`
       : '来自本次回答',
     meta: card.tool,
-    taskId: task.id,
-    createdAt: '刚刚',
+    taskId: turn.id,
+    createdAt: turn.createdAt,
   }
 }
 
-function applyEvent(task: Task, type: string, payload: RunEventPayload) {
+function applyEvent(turn: ChatTurn, type: string, payload: RunEventPayload) {
   switch (type) {
     case 'step_start':
-      task.steps.push({
+      turn.steps.push({
         id: `s${payload.seq}`,
         kind: 'thought',
         title: String(payload.title ?? '理解问题'),
@@ -464,7 +815,7 @@ function applyEvent(task: Task, type: string, payload: RunEventPayload) {
       })
       break
     case 'plan':
-      task.plan = ((payload.items as { id: string; goal: string }[] | undefined) ?? []).map(
+      turn.plan = ((payload.items as { id: string; goal: string }[] | undefined) ?? []).map(
         (item, index) => ({
           id: item.id,
           label: item.goal,
@@ -473,7 +824,7 @@ function applyEvent(task: Task, type: string, payload: RunEventPayload) {
       )
       break
     case 'action':
-      task.steps.push({
+      turn.steps.push({
         id: `s${payload.seq}`,
         kind: 'action',
         title: String(payload.tool ?? 'tool'),
@@ -491,7 +842,7 @@ function applyEvent(task: Task, type: string, payload: RunEventPayload) {
       const detail: string[] = []
       if (payload.elapsed_ms) detail.push(`耗时 ${payload.elapsed_ms}ms`)
       if (boost) detail.push(`薄弱章节加权 ${boost} 个`)
-      task.steps.push({
+      turn.steps.push({
         id: `s${payload.seq}`,
         kind: 'observation',
         title: summary.length > 48 ? `${summary.slice(0, 48)}…` : summary,
@@ -502,41 +853,41 @@ function applyEvent(task: Task, type: string, payload: RunEventPayload) {
       break
     }
     case 'token':
-      task.streaming = (task.streaming ?? '') + String(payload.text ?? '')
+      turn.streaming = (turn.streaming ?? '') + String(payload.text ?? '')
       break
     case 'final': {
-      task.answer = String(payload.answer_markdown ?? '')
-      task.streaming = ''
-      task.status = statusOf(String(payload.status ?? 'completed'))
-      task.sources = ((payload.citations as Evidence[] | undefined) ?? []).map(toSource)
-      task.artifacts = ((payload.cards as Card[] | undefined) ?? []).map((card, index) =>
-        toArtifact(card, index, task),
+      turn.answer = String(payload.answer_markdown ?? '')
+      turn.streaming = ''
+      turn.status = statusOf(String(payload.status ?? 'completed'))
+      turn.sources = ((payload.citations as Evidence[] | undefined) ?? []).map(toSource)
+      turn.artifacts = ((payload.cards as Card[] | undefined) ?? []).map((card, index) =>
+        toArtifact(card, index, turn),
       )
       const calcCard = ((payload.cards as Card[] | undefined) ?? []).find(
         (card) => card.type === 'calculation',
       )
       if (calcCard?.data) {
-        task.calc = calcCard.data as unknown as Task['calc']
-        prefix.value = Number(calcCard.data.prefix ?? prefix.value)
+        turn.calc = calcCard.data as unknown as CalcCard
+        prefixByTurn[turn.id] = Number(calcCard.data.prefix ?? 27)
       }
-      task.plan = task.plan.map((item) => ({ ...item, state: 'done' as const }))
+      turn.plan = turn.plan.map((item) => ({ ...item, state: 'done' as const }))
       break
     }
     case 'input.required':
-      task.status = 'waiting_approval'
-      task.pending = payload.pending_input as Task['pending']
+      turn.status = 'waiting_approval'
+      turn.pending = payload.pending_input as PendingApproval
       break
     case 'resumed':
-      task.status = 'running'
-      if ('approved' in payload) task.pending = null
+      turn.status = 'running'
+      if ('approved' in payload) turn.pending = null
       break
     case 'run.failed':
-      task.status = 'failed'
-      task.answer = String(payload.message ?? '运行失败，请重试')
+      turn.status = 'failed'
+      turn.answer = String(payload.message ?? '运行失败，请重试')
       break
     case 'run.cancelled':
-      task.status = 'done'
-      task.answer = '已取消本次操作'
+      turn.status = 'done'
+      turn.answer = '已取消本次操作'
       break
   }
 }
@@ -569,6 +920,22 @@ function applyEvent(task: Task, type: string, payload: RunEventPayload) {
       </div>
 
       <div class="min-h-0 flex-1 overflow-y-auto px-2 pb-3">
+        <div v-if="loadingSessions && !threads.length" class="px-3 py-8 text-center text-[11px] text-muted">
+          正在加载任务…
+        </div>
+        <div v-else-if="loadError" class="px-3 py-6 text-center">
+          <p class="text-[11px] leading-relaxed text-muted">{{ loadError }}</p>
+          <button
+            class="pill-btn mx-auto mt-3 h-7 border border-line bg-surface px-3 text-[10.5px] text-subink hover:border-line-strong"
+            @click="loadSessions"
+          >
+            <RefreshCw :size="11" />
+            重试
+          </button>
+        </div>
+        <div v-else-if="!threads.length" class="px-3 py-8 text-center text-[11px] text-muted">
+          还没有提问记录，输入问题开始第一个任务。
+        </div>
         <div v-for="[group, list] in groups" :key="group" class="mb-3">
           <p class="px-2.5 pb-1 text-[9.5px] uppercase tracking-[0.08em] text-muted">{{ group }}</p>
           <button
@@ -580,7 +947,7 @@ function applyEvent(task: Task, type: string, payload: RunEventPayload) {
                 ? 'bg-surface shadow-[0_1px_2px_rgba(16,24,40,0.05)]'
                 : 'hover:bg-surface/60'
             "
-            @click="openTask(t)"
+            @click="openThread(t)"
           >
             <div class="flex items-center gap-1.5">
               <span
@@ -606,6 +973,7 @@ function applyEvent(task: Task, type: string, payload: RunEventPayload) {
               <span class="rounded-full bg-tint px-1.5 py-[1px] text-[9px] text-muted">
                 {{ t.mode === 'rag' ? '快速' : '深度' }}
               </span>
+              <span v-if="t.runCount > 1" class="text-[9px] text-muted">{{ t.runCount }} 轮</span>
               <span class="text-[9.5px] text-muted">{{ t.createdAt }}</span>
               <span
                 v-if="t.status === 'waiting_approval'"
@@ -636,13 +1004,16 @@ function applyEvent(task: Task, type: string, payload: RunEventPayload) {
             <Sparkles :size="13" />
           </span>
           <span class="truncate text-[12.5px] font-medium">
-            {{ draft ? '新任务' : activeTask?.title ?? '新任务' }}
-          </span>
-          <span class="hidden shrink-0 rounded-full border border-line px-2 py-0.5 text-[10px] text-muted md:inline">
-            {{ activeTask?.chapter ?? '第 3 章 · 网络层' }}
+            {{ draft ? '新任务' : activeThread?.title ?? '新任务' }}
           </span>
           <span
-            v-if="activeTask?.status === 'waiting_approval'"
+            v-if="!draft && activeChapterLabel"
+            class="hidden shrink-0 rounded-full border border-line px-2 py-0.5 text-[10px] text-muted md:inline"
+          >
+            {{ activeChapterLabel }}
+          </span>
+          <span
+            v-if="!draft && activeThread?.status === 'waiting_approval'"
             class="shrink-0 rounded-full bg-warn/12 px-2 py-0.5 text-[10px] text-warn"
           >
             待审批
@@ -666,219 +1037,261 @@ function applyEvent(task: Task, type: string, payload: RunEventPayload) {
         </div>
       </header>
 
-      <div class="min-h-0 flex-1 overflow-y-auto px-3.5 py-4 sm:px-5 sm:py-5">
-        <div v-if="draft || !activeTask" class="mx-auto flex h-full w-full max-w-[720px] flex-col justify-center pb-10">
+      <div ref="threadScrollRef" class="min-h-0 flex-1 overflow-y-auto px-3.5 py-4 sm:px-5 sm:py-5">
+        <div v-if="draft || !activeThread" class="mx-auto flex h-full w-full max-w-[720px] flex-col justify-center pb-10">
           <div class="grid h-11 w-11 place-items-center rounded-[13px] bg-brand-soft text-brand">
             <Sparkles :size="20" />
           </div>
           <h2 class="mt-4 text-[19px] font-semibold tracking-tight">要解决哪个问题？</h2>
-          <p class="mt-1.5 max-w-[460px] text-[12px] leading-relaxed text-muted">
-            提问会创建一个任务：右侧同步生成计划，过程可回放，结论可以存成笔记或练习。
+          <p class="mt-1.5 max-w-[480px] text-[12px] leading-relaxed text-muted">
+            每次新建提问会保存为一个独立任务，支持在任务内多轮追问（如子网换前缀重算）；结论可存为笔记并定位课程原文。
           </p>
           <div class="mt-5 grid gap-2 sm:grid-cols-2">
             <button
               v-for="q in ['计算 192.168.10.137/27 的子网范围', 'TCP 为什么需要三次握手', '对比 CSMA/CD 与 CSMA/CA', 'CIDR 路由聚合怎么算']"
               :key="q"
               class="rounded-xl border border-line bg-tint-soft px-3.5 py-2.5 text-left text-[11.5px] text-subink transition-all hover:border-line-strong hover:bg-surface"
-              @click="input = q"
+              @click="input = q; textareaRef?.focus()"
             >
               {{ q }}
             </button>
           </div>
         </div>
 
-        <div v-else class="mx-auto flex w-full max-w-[800px] flex-col gap-4">
-          <div class="flex justify-end">
-            <div class="max-w-[78%]">
-              <div class="rounded-[16px] rounded-tr-[5px] bg-tint px-4 py-2.5 text-[12.5px] leading-relaxed text-subink">
-                {{ activeTask.question }}
+        <div v-else class="mx-auto flex w-full max-w-[800px] flex-col gap-6 pb-4">
+          <div
+            v-for="turn in activeThread.turns"
+            :key="turn.id"
+            class="flex flex-col gap-3 rounded-2xl transition-colors"
+            :class="activeThread.turns.length > 1 && activeTurn?.id === turn.id ? 'ring-1 ring-brand/15 bg-tint-soft/35 p-3 -mx-3' : ''"
+            @click="activeTurnId = turn.id"
+          >
+            <div class="flex justify-end">
+              <div class="max-w-[82%]">
+                <div class="rounded-[16px] rounded-tr-[5px] bg-tint px-4 py-2.5 text-[12.5px] leading-relaxed text-subink whitespace-pre-wrap">
+                  {{ turn.question }}
+                </div>
+                <div class="mt-1 text-right text-[10px] text-muted">{{ turn.createdAt }}</div>
               </div>
-              <div class="mt-1 text-right text-[10px] text-muted">{{ activeTask.createdAt }}</div>
-            </div>
-          </div>
-
-          <div class="w-full">
-            <div class="flex items-center gap-2 text-[10.5px] text-muted">
-              <span class="grid h-5 w-5 place-items-center rounded-md bg-brand-soft text-brand">
-                <Sparkles :size="12" />
-              </span>
-              智能助教 · {{ activeTask.mode === 'rag' ? '检索模式' : '智能体模式' }}
             </div>
 
-            <div
-              v-if="activeTask.steps.length"
-              class="mt-2.5 overflow-hidden rounded-xl border border-line bg-tint-soft"
-            >
-              <button
-                class="flex w-full items-center justify-between px-3.5 py-2.5 text-[11px] text-muted transition-colors hover:text-subink"
-                @click="stepsOpen = !stepsOpen"
-              >
-                <span class="flex items-center gap-1.5">
-                  <Activity :size="12" />
-                  {{ activeTask.steps.length }} 步 · {{ totalMs }}ms · {{ toolCount }} 次工具调用
+            <div class="w-full">
+              <div class="flex items-center gap-2 text-[10.5px] text-muted">
+                <span class="grid h-5 w-5 place-items-center rounded-md bg-brand-soft text-brand">
+                  <Sparkles :size="12" />
                 </span>
-                <ChevronDown :size="13" :class="['transition-transform', stepsOpen ? 'rotate-180' : '']" />
-              </button>
+                智能助教 · {{ turn.mode === 'rag' ? '检索模式' : '智能体模式' }}
+                <span
+                  v-if="activeThread.turns.length > 1 && activeTurn?.id === turn.id"
+                  class="rounded-full bg-brand-soft px-1.5 py-0.5 text-[9.5px] text-brand"
+                >
+                  当前查看右栏
+                </span>
+              </div>
 
-              <ol v-if="stepsOpen" class="relative flex flex-col gap-3 border-t border-line px-3.5 py-3 pl-8">
-                <span class="absolute bottom-4 left-[18px] top-4 w-px bg-line" />
-                <li v-for="s in activeTask.steps" :key="s.id" class="relative">
-                  <span
-                    class="absolute -left-[20px] top-0.5 grid h-3 w-3 place-items-center rounded-full border border-line bg-surface"
-                  >
-                    <span
-                      class="h-1 w-1 rounded-full"
-                      :class="s.kind === 'action' ? 'bg-brand' : s.kind === 'observation' ? 'bg-success' : s.kind === 'approval' ? 'bg-warn' : 'bg-line-strong'"
-                    />
+              <div
+                v-if="turn.steps.length"
+                class="mt-2.5 overflow-hidden rounded-xl border border-line bg-tint-soft"
+              >
+                <button
+                  class="flex w-full items-center justify-between px-3.5 py-2.5 text-[11px] text-muted transition-colors hover:text-subink"
+                  @click.stop="stepsOpenByTurn[turn.id] = !stepsOpenByTurn[turn.id]"
+                >
+                  <span class="flex items-center gap-1.5">
+                    <Activity :size="12" />
+                    {{ turn.steps.length }} 步 · {{ turnTotalMs(turn) }}ms · {{ turnToolCount(turn) }} 次工具调用
                   </span>
-                  <div class="flex items-start justify-between gap-2">
-                    <span class="flex items-center gap-1.5 text-[11px] font-medium text-subink">
-                      <Wrench v-if="s.kind === 'action'" :size="11" class="text-brand" />
-                      <Eye v-else-if="s.kind === 'observation'" :size="11" class="text-success" />
-                      <ShieldAlert v-else-if="s.kind === 'approval'" :size="11" class="text-warn" />
-                      <Sparkles v-else :size="11" class="text-muted" />
-                      {{ s.title }}
+                  <ChevronDown :size="13" :class="['transition-transform', stepsOpenByTurn[turn.id] ? 'rotate-180' : '']" />
+                </button>
+
+                <ol v-if="stepsOpenByTurn[turn.id]" class="relative flex flex-col gap-3 border-t border-line px-3.5 py-3 pl-8">
+                  <span class="absolute bottom-4 left-[18px] top-4 w-px bg-line" />
+                  <li v-for="s in turn.steps" :key="s.id" class="relative">
+                    <span
+                      class="absolute -left-[20px] top-0.5 grid h-3 w-3 place-items-center rounded-full border border-line bg-surface"
+                    >
+                      <span
+                        class="h-1 w-1 rounded-full"
+                        :class="s.kind === 'action' ? 'bg-brand' : s.kind === 'observation' ? 'bg-success' : s.kind === 'approval' ? 'bg-warn' : 'bg-line-strong'"
+                      />
                     </span>
-                    <span v-if="s.ms" class="shrink-0 font-mono text-[9.5px] text-muted">{{ s.ms }}ms</span>
-                  </div>
-                  <p v-if="s.detail" class="mt-0.5 break-words text-[10.5px] leading-relaxed text-muted">
-                    {{ s.detail }}
-                  </p>
-                </li>
-              </ol>
-            </div>
-
-            <div
-              v-if="activeTask.status === 'waiting_approval'"
-              class="mt-4 overflow-hidden rounded-xl border border-warn/35 bg-warn/8"
-            >
-              <div class="flex items-center gap-1.5 border-b border-warn/20 px-3.5 py-2.5 text-[11px] font-medium text-warn">
-                <ShieldAlert :size="13" />
-                这个动作需要你确认
+                    <div class="flex items-start justify-between gap-2">
+                      <span class="flex items-center gap-1.5 text-[11px] font-medium text-subink">
+                        <Wrench v-if="s.kind === 'action'" :size="11" class="text-brand" />
+                        <Eye v-else-if="s.kind === 'observation'" :size="11" class="text-success" />
+                        <ShieldAlert v-else-if="s.kind === 'approval'" :size="11" class="text-warn" />
+                        <Sparkles v-else :size="11" class="text-muted" />
+                        {{ s.title }}
+                      </span>
+                      <span v-if="s.ms" class="shrink-0 font-mono text-[9.5px] text-muted">{{ s.ms }}ms</span>
+                    </div>
+                    <p v-if="s.detail" class="mt-0.5 break-words text-[10.5px] leading-relaxed text-muted">
+                      {{ s.detail }}
+                    </p>
+                  </li>
+                </ol>
               </div>
-              <div class="px-3.5 py-3">
-                <p class="text-[12px] font-medium text-ink">
-                  {{
-                    activeTask.pending?.tool_call_id === 'reindex_course'
-                      ? '重建课程索引'
-                      : '需要确认的操作'
-                  }}
-                </p>
-                <p class="mt-1 text-[10.5px] leading-relaxed text-muted">
-                  {{ activeTask.pending?.prompt ?? '需要你确认' }}
-                </p>
-                <div class="mt-3 flex gap-2">
-                  <button class="pill-btn h-8 bg-ink px-3 text-[11px] text-canvas" :disabled="streaming" @click="decide(true)">
-                    <Check :size="12" />
-                    批准
-                  </button>
-                  <button class="pill-btn h-8 border border-line bg-surface px-3 text-[11px] text-muted" :disabled="streaming" @click="decide(false)">
-                    拒绝
-                  </button>
+
+              <div
+                v-if="turn.status === 'waiting_approval'"
+                class="mt-4 overflow-hidden rounded-xl border border-warn/35 bg-warn/8"
+              >
+                <div class="flex items-center gap-1.5 border-b border-warn/20 px-3.5 py-2.5 text-[11px] font-medium text-warn">
+                  <ShieldAlert :size="13" />
+                  这个动作需要你确认
                 </div>
-              </div>
-            </div>
-
-            <template v-else>
-              <p v-if="activeTask.streaming" class="mt-3 whitespace-pre-wrap text-[13px] leading-[1.85] text-subink">
-                {{ activeTask.streaming }}
-              </p>
-              <div v-else-if="activeTask.answer" class="answer-md mt-3 text-[13px] leading-[1.85] text-subink" v-html="renderedAnswer" />
-              <p v-else class="mt-3 text-[13px] leading-[1.85] text-subink">正在读取课程资料…</p>
-              <p v-if="activeTask.status === 'failed'" class="mt-2 text-[10.5px] text-[#E36A6A]">
-                这次运行失败了，可以调整提问后重试。
-              </p>
-
-              <div v-if="hasCalc" class="mt-3.5 overflow-hidden rounded-xl border border-line bg-surface">
-                <div class="flex flex-wrap items-center justify-between gap-2 border-b border-line px-4 py-2.5">
-                  <span class="text-[10.5px] font-medium text-subink">地址空间 · /{{ prefix }}</span>
-                  <div class="flex items-center gap-1.5">
-                    <button
-                      class="grid h-6 w-6 place-items-center rounded-lg border border-line text-muted hover:border-line-strong"
-                      :disabled="prefix <= 24"
-                      @click="prefix = Math.max(24, prefix - 1)"
-                    >
-                      <span class="text-[13px] leading-none">−</span>
+                <div class="px-3.5 py-3">
+                  <p class="text-[12px] font-medium text-ink">
+                    {{
+                      turn.pending?.tool_call_id === 'reindex_course'
+                        ? '重建课程索引'
+                        : '需要确认的操作'
+                    }}
+                  </p>
+                  <p class="mt-1 text-[10.5px] leading-relaxed text-muted">
+                    {{ turn.pending?.prompt ?? '需要你确认' }}
+                  </p>
+                  <div class="mt-3 flex gap-2">
+                    <button class="pill-btn h-8 bg-ink px-3 text-[11px] text-canvas" :disabled="streaming" @click.stop="decide(turn, true)">
+                      <Check :size="12" />
+                      批准
                     </button>
-                    <span class="w-6 text-center font-mono text-[10.5px] text-subink">{{ prefix }}</span>
-                    <button
-                      class="grid h-6 w-6 place-items-center rounded-lg border border-line text-muted hover:border-line-strong"
-                      :disabled="prefix >= 30"
-                      @click="prefix = Math.min(30, prefix + 1)"
-                    >
-                      <span class="text-[13px] leading-none">+</span>
+                    <button class="pill-btn h-8 border border-line bg-surface px-3 text-[11px] text-muted" :disabled="streaming" @click.stop="decide(turn, false)">
+                      拒绝
                     </button>
                   </div>
                 </div>
+              </div>
 
-                <div class="px-4 py-3">
-                  <div class="flex items-center gap-1">
-                    <div
-                      v-for="(b, i) in blocks"
-                      :key="i"
-                      class="flex h-7 flex-1 items-center justify-center rounded-[5px] font-mono text-[9px]"
-                      :class="b.active ? 'bg-brand text-canvas' : 'bg-tint text-muted'"
-                    >
-                      .{{ b.label }}
+              <template v-else>
+                <p v-if="turn.streaming" class="mt-3 whitespace-pre-wrap text-[13px] leading-[1.85] text-subink">
+                  {{ turn.streaming }}
+                </p>
+                <div v-else-if="turn.answer" class="answer-md mt-3 text-[13px] leading-[1.85] text-subink" v-html="renderMd(turn.answer)" />
+                <p v-else class="mt-3 text-[13px] leading-[1.85] text-subink">正在读取课程资料…</p>
+                <p v-if="turn.status === 'failed'" class="mt-2 text-[10.5px] text-[#E36A6A]">
+                  这次运行失败了，可以调整提问后重试。
+                </p>
+
+                <div v-if="turn.calc" class="mt-3.5 overflow-hidden rounded-xl border border-line bg-surface">
+                  <div class="flex flex-wrap items-center justify-between gap-2 border-b border-line px-4 py-2.5">
+                    <span class="text-[10.5px] font-medium text-subink">
+                      地址空间试算 · {{ calcOf(turn).ip }} /{{ calcOf(turn).prefix }}
+                    </span>
+                    <div class="flex items-center gap-1.5">
+                      <button
+                        class="grid h-6 w-6 place-items-center rounded-lg border border-line text-muted hover:border-line-strong disabled:opacity-35"
+                        :disabled="calcPrefix(turn) <= 8"
+                        @click.stop="setCalcPrefix(turn, calcPrefix(turn) - 1)"
+                      >
+                        <span class="text-[13px] leading-none">−</span>
+                      </button>
+                      <span class="w-7 text-center font-mono text-[10.5px] text-subink">/{{ calcPrefix(turn) }}</span>
+                      <button
+                        class="grid h-6 w-6 place-items-center rounded-lg border border-line text-muted hover:border-line-strong disabled:opacity-35"
+                        :disabled="calcPrefix(turn) >= 30"
+                        @click.stop="setCalcPrefix(turn, calcPrefix(turn) + 1)"
+                      >
+                        <span class="text-[13px] leading-none">+</span>
+                      </button>
                     </div>
                   </div>
-                  <div class="mt-3 grid grid-cols-3 gap-2">
-                    <div>
-                      <div class="text-[9.5px] text-muted">网络地址</div>
-                      <div class="mt-0.5 font-mono text-[11px] text-ink">{{ calc.network }}</div>
+
+                  <div class="px-4 py-3">
+                    <div v-if="blocksOf(turn).length" class="mb-3 flex items-center gap-1">
+                      <div
+                        v-for="(b, i) in blocksOf(turn)"
+                        :key="i"
+                        class="flex h-7 flex-1 items-center justify-center rounded-[5px] font-mono text-[9.5px]"
+                        :class="b.active ? 'bg-brand text-canvas' : 'bg-tint text-muted'"
+                      >
+                        .{{ b.label }}
+                      </div>
                     </div>
-                    <div>
-                      <div class="text-[9.5px] text-muted">广播地址</div>
-                      <div class="mt-0.5 font-mono text-[11px] text-ink">{{ calc.broadcast }}</div>
+                    <div class="grid grid-cols-3 gap-2">
+                      <div>
+                        <div class="text-[9.5px] text-muted">网络地址</div>
+                        <div class="mt-0.5 font-mono text-[11px] text-ink">{{ calcOf(turn).network }}</div>
+                      </div>
+                      <div>
+                        <div class="text-[9.5px] text-muted">广播地址</div>
+                        <div class="mt-0.5 font-mono text-[11px] text-ink">{{ calcOf(turn).broadcast }}</div>
+                      </div>
+                      <div>
+                        <div class="text-[9.5px] text-muted">可用主机</div>
+                        <div class="mt-0.5 font-mono text-[11px] text-ink">{{ calcOf(turn).usable }} 个</div>
+                      </div>
                     </div>
-                    <div>
-                      <div class="text-[9.5px] text-muted">可用主机</div>
-                      <div class="mt-0.5 font-mono text-[11px] text-ink">{{ calc.usable }} 个</div>
-                    </div>
+                    <p class="mt-3 font-mono text-[10px] text-muted">
+                      {{ calcOf(turn).first }} – {{ calcOf(turn).last }} · 块大小 {{ calcOf(turn).block }}
+                    </p>
                   </div>
-                  <p class="mt-3 font-mono text-[10px] text-muted">
-                    {{ calc.first }} – {{ calc.last }} · 块大小 {{ calc.block }}
-                  </p>
                 </div>
-              </div>
 
-              <div class="mt-3.5 flex flex-wrap items-center gap-1.5">
-                <button
-                  class="pill-btn h-7 border border-line bg-surface px-2.5 text-[10.5px] text-subink hover:border-line-strong"
-                  @click="saveNote"
-                >
-                  <StickyNote :size="11" />
-                  {{ savedIds.includes(activeTask.id) ? '已存为笔记' : '存为笔记' }}
-                </button>
-                <button
-                  class="pill-btn h-7 border border-line bg-surface px-2.5 text-[10.5px] text-subink hover:border-line-strong"
-                  @click="makeQuiz"
-                >
-                  <Zap :size="11" />
-                  出 3 道题
-                </button>
-                <button
-                  class="pill-btn h-7 border border-line bg-surface px-2.5 text-[10.5px] text-subink hover:border-line-strong"
-                  @click="notify('已加入今日任务')"
-                >
-                  <ListChecks :size="11" />
-                  加入今日任务
-                </button>
-                <button
-                  class="pill-btn h-7 border border-line bg-surface px-2.5 text-[10.5px] text-muted hover:border-line-strong"
-                  @click="copyAnswer"
-                >
-                  <Copy :size="11" />
-                  复制
-                </button>
-              </div>
-            </template>
+                <div v-if="turn.answer && turn.status === 'done'" class="mt-3.5 flex flex-wrap items-center gap-1.5">
+                  <button
+                    class="pill-btn h-7 border border-line bg-surface px-2.5 text-[10.5px] text-subink hover:border-line-strong disabled:opacity-50"
+                    :disabled="savingRunId === turn.id"
+                    @click.stop="saveNote(turn)"
+                  >
+                    <StickyNote :size="11" />
+                    {{ savingRunId === turn.id ? '保存中…' : savedRunIds.has(turn.id) ? '已存笔记' : '存为笔记' }}
+                  </button>
+                  <button
+                    class="pill-btn h-7 border border-line bg-surface px-2.5 text-[10.5px] text-subink hover:border-line-strong"
+                    @click.stop="practiceRelated(turn)"
+                  >
+                    <PenLine :size="11" />
+                    去练相关题
+                  </button>
+                  <button
+                    class="pill-btn h-7 border border-line bg-surface px-2.5 text-[10.5px] text-muted hover:border-line-strong"
+                    @click.stop="copyAnswer(turn)"
+                  >
+                    <Copy :size="11" />
+                    复制
+                  </button>
+                </div>
+              </template>
+            </div>
           </div>
         </div>
       </div>
 
       <div class="shrink-0 border-t border-line bg-surface px-3 pb-2.5 pt-2 sm:px-5 sm:py-3">
-        <div class="mx-auto w-full max-w-[800px]">
+        <div class="relative mx-auto w-full max-w-[800px]">
+          <div
+            v-if="refPickerOpen"
+            class="absolute bottom-full left-0 z-20 mb-2 w-full max-w-[360px] overflow-hidden rounded-2xl border border-line bg-surface shadow-[0_18px_48px_-18px_rgba(16,24,40,0.28)]"
+          >
+            <div class="flex items-center gap-2 border-b border-line px-3 py-2">
+              <Search :size="13" class="text-muted" />
+              <input
+                v-model="refKeyword"
+                type="text"
+                placeholder="筛选知识点或课程文档"
+                class="h-6 min-w-0 flex-1 bg-transparent text-[11.5px] outline-none placeholder:text-muted"
+              />
+              <button class="icon-btn h-6 w-6" aria-label="关闭引用选择" @click="refPickerOpen = false">
+                <X :size="13" />
+              </button>
+            </div>
+            <ul v-if="filteredRefs.length" class="max-h-[220px] overflow-y-auto p-1">
+              <li v-for="opt in filteredRefs" :key="`${opt.kind}-${opt.id}`">
+                <button
+                  class="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[11.5px] text-subink hover:bg-tint-soft hover:text-ink"
+                  @click="insertRef(opt)"
+                >
+                  <span class="truncate">{{ opt.label }}</span>
+                  <span class="shrink-0 rounded-full bg-tint px-1.5 py-0.5 text-[9.5px] text-muted">
+                    {{ opt.kind === 'document' ? '文档' : '知识点' }}
+                  </span>
+                </button>
+              </li>
+            </ul>
+            <p v-else class="px-3 py-4 text-center text-[11px] text-muted">没有匹配的知识点或文档</p>
+          </div>
+
           <!-- 手机：左栏任务、右栏计划/产物/来源改成可点开的抽屉 -->
           <div class="scroll-x mb-2 flex items-center gap-1.5 overflow-x-auto xl:hidden">
             <button
@@ -886,7 +1299,7 @@ function applyEvent(task: Task, type: string, payload: RunEventPayload) {
               @click="openTasks"
             >
               <ListChecks :size="11" />
-              任务 {{ localTasks.length }}
+              任务 {{ threads.length }}
             </button>
             <button
               class="pill-btn h-7 shrink-0 border border-line bg-tint-soft px-2.5 text-[10.5px] text-subink"
@@ -898,42 +1311,52 @@ function applyEvent(task: Task, type: string, payload: RunEventPayload) {
               class="pill-btn h-7 shrink-0 border border-line bg-tint-soft px-2.5 text-[10.5px] text-subink"
               @click="openDetail('artifact')"
             >
-              产物 {{ activeTask?.artifacts.length ?? 0 }}
+              产物 {{ activeTurn?.artifacts.length ?? 0 }}
             </button>
             <button
               class="pill-btn h-7 shrink-0 border border-line bg-tint-soft px-2.5 text-[10.5px] text-subink"
               @click="openDetail('source')"
             >
-              来源 {{ activeTask?.sources.length ?? 0 }}
+              来源 {{ activeTurn?.sources.length ?? 0 }}
             </button>
             <span
-              v-if="activeTask && activeTask.status === 'waiting_approval'"
+              v-if="activeThread && activeThread.status === 'waiting_approval'"
               class="shrink-0 rounded-full bg-warn/12 px-2 py-0.5 text-[9.5px] text-warn"
             >
               待审批
             </span>
           </div>
-          <div class="flex items-end gap-2 rounded-[16px] border border-line bg-surface px-3 py-2.5 shadow-[0_2px_10px_-6px_rgba(16,24,40,0.12)] focus-within:border-brand/45 focus-within:ring-2 focus-within:ring-brand/10">
-            <button class="icon-btn h-7 w-7" aria-label="引用文档或知识点" @click="notify('已打开引用选择器')">
+
+          <div class="flex items-end gap-2 rounded-[16px] border border-line bg-surface px-3 py-2 shadow-[0_2px_10px_-6px_rgba(16,24,40,0.12)] focus-within:border-brand/45 focus-within:ring-2 focus-within:ring-brand/10">
+            <button
+              class="icon-btn mb-0.5 h-7 w-7"
+              :class="refPickerOpen ? 'text-brand' : ''"
+              aria-label="引用文档或知识点"
+              title="插入知识点或文档名称"
+              @click="toggleRefPicker"
+            >
               <AtSign :size="14" />
             </button>
-            <input
+            <textarea
+              ref="textareaRef"
               v-model="input"
-              type="text"
-              placeholder="输入问题"
-              class="h-7 min-w-0 flex-1 bg-transparent text-[12.5px] outline-none placeholder:text-muted"
-              @keydown.enter="send"
+              rows="1"
+              :placeholder="draft || !activeThread ? '输入问题，开启新任务' : '继续追问（如：换成 /28 呢？）'"
+              class="max-h-[140px] min-h-[28px] min-w-0 flex-1 resize-none bg-transparent py-1 text-[12.5px] leading-relaxed outline-none placeholder:text-muted"
+              @keydown="onTextareaKeydown"
             />
             <button
-              class="grid h-[28px] w-[28px] shrink-0 place-items-center rounded-full bg-ink text-canvas transition-all hover:opacity-90 active:scale-95 disabled:opacity-30"
-              :disabled="!input.trim()"
+              class="mb-0.5 grid h-[28px] w-[28px] shrink-0 place-items-center rounded-full bg-ink text-canvas transition-all hover:opacity-90 active:scale-95 disabled:opacity-30"
+              :disabled="!input.trim() || streaming"
+              aria-label="发送问题"
               @click="send"
             >
               <ArrowUp :size="13" />
             </button>
           </div>
-          <div class="mt-1.5 hidden text-[9.5px] text-muted sm:block">
-            <span>Enter 发送 · Shift+Enter 换行</span>
+          <div class="mt-1.5 hidden items-center justify-between text-[10px] text-muted sm:flex">
+            <span>Enter 发送 · Shift+Enter 换行 · @ 引用知识点或文档</span>
+            <span v-if="!draft && activeThread">当前在「{{ activeThread.title }}」内追问</span>
           </div>
         </div>
       </div>
@@ -958,11 +1381,11 @@ function applyEvent(task: Task, type: string, payload: RunEventPayload) {
         >
           <component :is="t.icon" :size="12" />
           {{ t.label }}
-          <span v-if="t.key === 'artifact' && activeTask" class="text-[9px] text-muted">
-            {{ activeTask.artifacts.length }}
+          <span v-if="t.key === 'artifact' && activeTurn" class="text-[9.5px] text-muted">
+            {{ activeTurn.artifacts.length }}
           </span>
-          <span v-if="t.key === 'source' && activeTask" class="text-[9px] text-muted">
-            {{ activeTask.sources.length }}
+          <span v-if="t.key === 'source' && activeTurn" class="text-[9.5px] text-muted">
+            {{ activeTurn.sources.length }}
           </span>
         </button>
         <button class="icon-btn h-7 w-7 xl:hidden" aria-label="收起详情" @click="mobilePanel = ''">
@@ -971,19 +1394,19 @@ function applyEvent(task: Task, type: string, payload: RunEventPayload) {
       </div>
 
       <div class="min-h-0 flex-1 overflow-y-auto p-3">
-        <div v-if="!activeTask" class="pt-16 text-center text-[11px] text-muted">
+        <div v-if="!activeTurn" class="pt-16 text-center text-[11px] text-muted">
           创建任务后，这里会出现计划、产物与来源。
         </div>
 
         <template v-else>
           <div v-if="tab === 'plan'">
             <div class="mb-2 flex items-center justify-between px-1">
-              <span class="text-[10px] text-muted">本次任务的执行计划</span>
-              <span class="font-mono text-[9.5px] text-muted">{{ totalMs }}ms</span>
+              <span class="text-[10.5px] text-muted">本轮执行计划</span>
+              <span class="font-mono text-[10px] text-muted">{{ totalMs }}ms</span>
             </div>
             <ol class="flex flex-col gap-0.5">
               <li
-                v-for="p in activeTask.plan"
+                v-for="p in activeTurn.plan"
                 :key="p.id"
                 class="flex items-start gap-2.5 rounded-lg px-1.5 py-2"
               >
@@ -1009,44 +1432,52 @@ function applyEvent(task: Task, type: string, payload: RunEventPayload) {
               </li>
             </ol>
             <div class="mt-2 rounded-xl border border-line bg-tint-soft px-3 py-2.5">
-              <div class="flex items-center gap-1.5 text-[10px] text-muted">
+              <div class="flex items-center gap-1.5 text-[10.5px] text-muted">
                 <Search :size="11" />
-                引用 {{ activeTask.sources.length }} 个片段 · {{ docCount }} 份文档
+                引用 {{ activeTurn.sources.length }} 个片段 · {{ docCount }} 份文档
               </div>
             </div>
           </div>
 
           <div v-else-if="tab === 'artifact'" class="flex flex-col gap-2">
-            <div v-if="!activeTask.artifacts.length" class="pt-14 text-center text-[11px] text-muted">
-              还没有产物。回答下方的操作会生成产物。
+            <div v-if="!activeTurn.artifacts.length" class="pt-14 text-center text-[11px] text-muted">
+              本轮暂无独立产物；点回答下方的「存为笔记」会归档到这里与「我的」。
             </div>
             <div
-              v-for="a in activeTask.artifacts"
+              v-for="a in activeTurn.artifacts"
               :key="a.id"
               class="rounded-xl border border-line bg-surface px-3 py-2.5 transition-colors hover:border-line-strong"
             >
               <div class="flex items-start justify-between gap-2">
                 <span class="text-[11.5px] font-medium text-ink">{{ a.title }}</span>
-                <span class="shrink-0 rounded-full bg-tint px-1.5 py-0.5 text-[9px] text-muted">
+                <span class="shrink-0 rounded-full bg-tint px-1.5 py-0.5 text-[9.5px] text-muted">
                   {{ artifactLabel[a.kind] }}
                 </span>
               </div>
-              <p class="mt-1 text-[10px] leading-relaxed text-muted">{{ a.summary }}</p>
+              <p class="mt-1 text-[10.5px] leading-relaxed text-muted">{{ a.summary }}</p>
               <div class="mt-2 flex items-center gap-2">
-                <button class="text-[9.5px] text-brand hover:underline" @click="notify('已打开产物')">打开</button>
-                <button class="text-[9.5px] text-muted hover:text-subink" @click="notify('已导出')">导出</button>
-                <span class="ml-auto text-[9px] text-muted">{{ a.createdAt }}</span>
+                <button
+                  class="inline-flex items-center gap-1 text-[10px] text-brand hover:underline"
+                  @click="exportArtifact(a)"
+                >
+                  <Download :size="10" />
+                  导出 Markdown
+                </button>
+                <span class="ml-auto text-[9.5px] text-muted">{{ a.createdAt }}</span>
               </div>
             </div>
           </div>
 
           <div v-else class="flex flex-col gap-2">
             <div class="mb-1 flex items-center justify-between px-1">
-              <span class="text-[10px] text-muted">引用原文</span>
-              <span class="text-[9px] text-muted">点击定位</span>
+              <span class="text-[10.5px] text-muted">引用原文</span>
+              <span class="text-[9.5px] text-muted">点击定位</span>
+            </div>
+            <div v-if="!activeTurn.sources.length" class="pt-12 text-center text-[11px] text-muted">
+              本轮未命中课程文档切片。
             </div>
             <button
-              v-for="s in activeTask.sources"
+              v-for="s in activeTurn.sources"
               :key="s.id"
               :data-source="s.chunkId"
               class="rounded-xl border border-line bg-surface px-3 py-2.5 text-left transition-colors hover:border-brand/35"
@@ -1057,21 +1488,21 @@ function applyEvent(task: Task, type: string, payload: RunEventPayload) {
                   <FileText :size="11" class="shrink-0 text-muted" />
                   <span class="truncate">{{ s.doc }}</span>
                 </span>
-                <span class="shrink-0 font-mono text-[9px] text-muted">{{ s.score.toFixed(2) }}</span>
+                <span class="shrink-0 font-mono text-[9.5px] text-muted">{{ s.score.toFixed(2) }}</span>
               </div>
-              <p class="mt-0.5 flex items-center gap-1.5 text-[9px] text-muted">
+              <p class="mt-0.5 flex items-center gap-1.5 text-[9.5px] text-muted">
                 <span class="truncate">{{ s.locator }}</span>
                 <span
                   v-if="s.carriedOver"
-                  class="shrink-0 rounded-full bg-brand/10 px-1.5 py-0.5 text-[8.5px] text-brand"
+                  class="shrink-0 rounded-full bg-brand/10 px-1.5 py-0.5 text-[9px] text-brand"
                   title="本轮检索未再次命中，沿用上一轮回答的引用"
                 >
                   沿用上一轮
                 </span>
               </p>
-              <p class="mt-1.5 line-clamp-3 text-[10px] leading-relaxed text-muted">{{ s.text }}</p>
+              <p class="mt-1.5 line-clamp-3 text-[10.5px] leading-relaxed text-muted">{{ s.text }}</p>
               <div class="mt-1.5 h-1 overflow-hidden rounded-full bg-tint">
-                <div class="h-full rounded-full bg-brand/60" :style="{ width: s.score * 100 + '%' }" />
+                <div class="h-full rounded-full bg-brand/60" :style="{ width: Math.min(s.score * 100, 100) + '%' }" />
               </div>
             </button>
           </div>
@@ -1081,7 +1512,7 @@ function applyEvent(task: Task, type: string, payload: RunEventPayload) {
 
     <div
       v-if="toast"
-      class="pointer-events-none fixed bottom-36 left-1/2 lg:bottom-20 z-50 -translate-x-1/2 rounded-full bg-ink px-3.5 py-1.5 text-[11px] text-canvas shadow-lg"
+      class="pointer-events-none fixed bottom-36 left-1/2 z-50 -translate-x-1/2 rounded-full bg-ink px-3.5 py-1.5 text-[11px] text-canvas shadow-lg lg:bottom-20"
     >
       {{ toast }}
     </div>

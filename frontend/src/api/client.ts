@@ -320,7 +320,30 @@ export interface SessionSummary {
   id: string
   course_id: string
   title: string
+  created_at?: string
+  run_count?: number
   last_run: { run_id: string; question: string; status: string; mode: string; created_at: string } | null
+}
+
+export interface SessionRunStepDto {
+  seq: number
+  type: string
+  payload: RunEventPayload
+}
+
+export interface SessionRunDto extends RunDetail {
+  mode: string
+  created_at: string
+  steps: SessionRunStepDto[]
+}
+
+export interface StudyNoteDto {
+  id: string
+  course_id: string
+  run_id: string | null
+  title: string
+  content: string
+  created_at: string
 }
 
 export interface RunDetail {

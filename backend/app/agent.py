@@ -30,6 +30,7 @@ from app.tools import subnet
 from app.util import new_id
 
 IP_RE = re.compile(r"(\d{1,3}(?:\.\d{1,3}){3})(?:\s*/\s*(\d{1,2}))?")
+PREFIX_ONLY_RE = re.compile(r"(?:^|[^\d.])/\s*(\d{1,2})(?!\d)")
 WRITE_INTENT_RE = re.compile(r"(重建.{0,8}索引|重新索引|导入文档|发布索引|批量导入|删除文档|覆盖索引)")
 
 TERMINAL = {"completed", "failed", "cancelled", "partial"}
@@ -83,13 +84,36 @@ async def _set_status(run_id: str, status: str, **fields: Any) -> None:
             setattr(run, key, value)
 
 
-def _plan(question: str, needs_approval: bool, mode: str = "agent") -> list[dict]:
+def _extract_ip_prefix(question: str, previous: dict | None = None) -> tuple[str, int] | None:
+    """从当前问题提取 IPv4 与前缀；追问只改前缀（如“换成 /28 呢”）时沿用上一轮 IP。"""
+    match = IP_RE.search(question)
+    if match:
+        return match.group(1), int(match.group(2)) if match.group(2) else 24
+    prefix_match = PREFIX_ONLY_RE.search(question)
+    if not prefix_match or not previous:
+        return None
+    prev_ip = str(previous.get("ip") or "")
+    if not prev_ip:
+        prev_match = IP_RE.search(str(previous.get("question") or ""))
+        if prev_match:
+            prev_ip = prev_match.group(1)
+    if not prev_ip:
+        return None
+    return prev_ip, int(prefix_match.group(1))
+
+
+def _plan(
+    question: str,
+    needs_approval: bool,
+    mode: str = "agent",
+    previous: dict | None = None,
+) -> list[dict]:
     steps = [
         {"key": "understand", "goal": "理解问题并确定需要的课程范围"},
         {"key": "retrieve", "goal": "检索课程文档中的相关片段"},
     ]
     if mode != "rag":
-        if IP_RE.search(question):
+        if _extract_ip_prefix(question, previous):
             steps.append({"key": "calculate", "goal": "按前缀计算网络地址、广播地址与可用主机数"})
         if needs_approval:
             steps.append({"key": "approval", "goal": "写操作需要人工确认后执行"})
@@ -101,7 +125,7 @@ async def analyze_node(state: TutorState) -> dict:
     question = state["question"]
     mode = "rag" if str(state.get("mode") or "") == "rag" else "agent"
     needs_approval = bool(WRITE_INTENT_RE.search(question))
-    plan = _plan(question, needs_approval, mode)
+    plan = _plan(question, needs_approval, mode, state.get("previous"))
     profile = state.get("profile") or {}
     profile_note = (
         f"，已结合 {profile['covered']} 个知识点的练习记录" if profile.get("attempts") else ""
@@ -182,11 +206,10 @@ async def retrieve_node(state: TutorState) -> dict:
 
 
 async def calculate_node(state: TutorState) -> dict:
-    match = IP_RE.search(state["question"])
-    if not match:
+    extracted = _extract_ip_prefix(state["question"], state.get("previous"))
+    if not extracted:
         return {"cards": []}
-    ip, prefix_text = match.group(1), match.group(2)
-    prefix = int(prefix_text) if prefix_text else 24
+    ip, prefix = extracted
     await emit(
         state["run_id"],
         "action",
@@ -301,12 +324,18 @@ async def compose_node(state: TutorState) -> dict:
             "已按你的确认执行索引重建（演示环境只记录审批结果，不实际改写课程索引）。\n\n" + answer
         )
     if settings.llm_ready:
-        answer = await _polish_with_model(question, evidence, answer, state.get("profile") or {})
+        answer = await _polish_with_model(
+            question, evidence, answer, state.get("profile") or {}, state.get("previous") or {}
+        )
     return {"answer": answer}
 
 
 async def _polish_with_model(
-    question: str, evidence: list[dict], fallback: str, profile: dict | None = None
+    question: str,
+    evidence: list[dict],
+    fallback: str,
+    profile: dict | None = None,
+    previous: dict | None = None,
 ) -> str:
     """有 Key 时用模型改写；失败不阻塞主流程。"""
     try:
@@ -324,8 +353,13 @@ async def _polish_with_model(
         instruction = "你是计算机网络课程助教。基于给定课程片段回答问题，保持中文、简洁、不要编造引用。"
         if profile_text:
             instruction = f"{instruction}\n\n{profile_text}"
+        prev_block = ""
+        if previous and previous.get("question"):
+            prev_answer = str(previous.get("answer") or "")[:240]
+            prev_block = f"同会话上一轮提问：{previous['question']}\n上一轮回答摘要：{prev_answer}\n\n"
         prompt = (
             f"{instruction}\n"
+            f"{prev_block}"
             f"问题：{question}\n课程片段：\n{context}\n\n已有草稿（可改写）：\n{fallback}"
         )
         response = await model.ainvoke(prompt)
@@ -465,10 +499,19 @@ async def execute_run(run_id: str, resume: dict | None = None) -> None:
                         .limit(1)
                     )
                 ).scalars().first()
+                prev_ip = ""
+                if previous:
+                    for card in previous.get("cards") if isinstance(previous, dict) else (previous.cards or []):
+                        if isinstance(card, dict) and card.get("type") == "calculation":
+                            prev_ip = str((card.get("data") or {}).get("ip") or "")
+                            if prev_ip:
+                                break
                 payload["previous"] = (
                     {
                         "run_id": previous.id,
                         "question": previous.question,
+                        "answer": (previous.answer_markdown or "")[:300],
+                        "ip": prev_ip,
                         "citations": (previous.citations or [])[:3],
                     }
                     if previous
