@@ -1196,14 +1196,25 @@ async def cancel_run(
 
 @router.get("/analytics/overview")
 async def analytics_overview(
-    request: Request, session: SessionDep, course_id: str = COURSE_ID
+    request: Request,
+    session: SessionDep,
+    course_id: str = COURSE_ID,
+    days: int | None = Query(default=None, ge=1, le=365),
 ) -> dict:
-    """课程使用统计：教师看全班，学生只看自己的 run 记录。"""
+    """课程使用统计：教师看全班，学生只看自己的 run 记录。传 days 时按最近 N 天窗口聚合。"""
     account = current_account(request)
     stmt = select(Run).where(Run.course_id == course_id)
     if account is not None and account.role != "teacher":
         stmt = stmt.where(Run.user_key == account.user_key)
-    runs = (await session.execute(stmt)).scalars().all()
+    all_runs = (await session.execute(stmt)).scalars().all()
+    today = utcnow().date()
+    week = [run for run in all_runs if run.created_at and (today - run.created_at.date()).days < 7]
+    month = [run for run in all_runs if run.created_at and (today - run.created_at.date()).days < 30]
+    runs = (
+        [run for run in all_runs if run.created_at and (today - run.created_at.date()).days < days]
+        if days is not None
+        else all_runs
+    )
     run_ids = [run.id for run in runs]
     tool_calls = 0
     if run_ids:
@@ -1215,15 +1226,12 @@ async def analytics_overview(
             )
             or 0
         )
-    today = utcnow().date()
-    week = [run for run in runs if run.created_at and (today - run.created_at.date()).days < 7]
-    month = [run for run in runs if run.created_at and (today - run.created_at.date()).days < 30]
 
     daily = [
         {
             "date": (today - timedelta(days=offset)).isoformat(),
             "count": sum(
-                1 for run in runs if run.created_at and run.created_at.date() == today - timedelta(days=offset)
+                1 for run in all_runs if run.created_at and run.created_at.date() == today - timedelta(days=offset)
             ),
         }
         for offset in range(13, -1, -1)
@@ -1598,8 +1606,9 @@ async def analytics_concepts(
     session: SessionDep,
     course_id: str = COURSE_ID,
     user_key: str | None = Depends(analytics_scope),
+    days: int | None = Query(default=None, ge=1, le=365),
 ) -> dict:
-    """概念粒度学情：教师端看全班掌握分布，学生端可只看自己。"""
+    """概念粒度学情：教师端看全班掌握分布，学生端可只看自己。传 days 时按最近 N 天窗口统计。"""
     concepts = (await session.execute(select(Concept).where(Concept.course_id == course_id))).scalars().all()
     questions = (
         await session.execute(select(Question).where(Question.course_id == course_id))
@@ -1607,6 +1616,9 @@ async def analytics_concepts(
     stmt = select(Attempt).where(Attempt.course_id == course_id)
     if user_key:
         stmt = stmt.where(Attempt.user_key == user_key)
+    if days is not None:
+        cutoff = utcnow() - timedelta(days=days)
+        stmt = stmt.where(Attempt.created_at >= cutoff)
     attempts = (await session.execute(stmt)).scalars().all()
     by_id = {question.id: question for question in questions}
 

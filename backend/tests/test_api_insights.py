@@ -196,6 +196,47 @@ async def test_analytics_concepts_counts_weak_students(fresh_retriever):
         assert scoped.json()["items"][0]["students"] == 1
 
 
+async def test_analytics_endpoints_respect_days_window(fresh_retriever):
+    from datetime import timedelta
+
+    async with api_harness() as (client, factory):
+        await seed_course(factory)
+        now = utcnow()
+        async with factory() as session:
+            session.add(ChatSession(id="s1", course_id=COURSE_ID, title="会话", user_key="demo_user"))
+            session.add_all(
+                [
+                    Run(id="r_recent", session_id="s1", course_id=COURSE_ID, user_key="demo_user",
+                        question="本周提问", mode="agent", status="completed", created_at=now - timedelta(days=1)),
+                    Run(id="r_old", session_id="s1", course_id=COURSE_ID, user_key="demo_user",
+                        question="半月前提问", mode="rag", status="completed", created_at=now - timedelta(days=15)),
+                ]
+            )
+            session.add_all(
+                [
+                    Attempt(id="a_recent", course_id=COURSE_ID, question_id="q_arp", user_key="demo_user",
+                            chapter_id="ch2", answer="B", is_correct=True, created_at=now - timedelta(days=2)),
+                    Attempt(id="a_old", course_id=COURSE_ID, question_id="q_arp", user_key="demo_user",
+                            chapter_id="ch2", answer="C", is_correct=False, created_at=now - timedelta(days=15)),
+                ]
+            )
+            await session.commit()
+
+        week_ov = (await client.get("/api/v2/analytics/overview", params={"days": 7})).json()
+        month_ov = (await client.get("/api/v2/analytics/overview", params={"days": 30})).json()
+        assert week_ov["questions"] == 1
+        assert week_ov["mode_split"] == {"rag": 0, "agent": 1}
+        assert month_ov["questions"] == 2
+        assert month_ov["mode_split"] == {"rag": 1, "agent": 1}
+
+        week_c = (await client.get("/api/v2/analytics/concepts", params={"days": 7})).json()
+        month_c = (await client.get("/api/v2/analytics/concepts", params={"days": 30})).json()
+        arp_week = next(item for item in week_c["items"] if item["concept_id"] == "c_arp")
+        arp_month = next(item for item in month_c["items"] if item["concept_id"] == "c_arp")
+        assert (arp_week["attempts"], arp_week["rate"]) == (1, 100)
+        assert (arp_month["attempts"], arp_month["rate"]) == (2, 50)
+
+
 async def test_practice_stats_groups_by_chapter_and_wrong_questions(fresh_retriever):
     async with api_harness() as (client, factory):
         await seed_course(factory)

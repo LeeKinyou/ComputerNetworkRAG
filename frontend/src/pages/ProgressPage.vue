@@ -5,6 +5,7 @@ import {
   BookMarked,
   Brain,
   CheckCheck,
+  ClipboardList,
   Clock3,
   RefreshCw,
   Sparkles,
@@ -17,7 +18,7 @@ import type {
   AnalyticsConcept,
   LearningPlan,
   LearningTrend,
-  PracticeAttemptRow,
+  PracticeStatsDto,
   WrongBook,
 } from '@/api/client'
 import { useStudent } from '@/composables/useStudent'
@@ -26,59 +27,56 @@ const { currentKey } = useStudent()
 const range = ref<'week' | 'month'>('week')
 const plan = ref<LearningPlan | null>(null)
 const wrongbook = ref<WrongBook | null>(null)
-const attempts = ref<PracticeAttemptRow[]>([])
 const concepts = ref<AnalyticsConcept[]>([])
 const trend = ref<LearningTrend | null>(null)
+const trend30 = ref<LearningTrend | null>(null)
+const totalStats = ref<PracticeStatsDto | null>(null)
+const loadError = ref('')
 
 async function load() {
   const key = currentKey.value
-  try {
-    const [p, w, a, c] = await Promise.all([
-      api.get<LearningPlan>(`/learning/next?user_key=${key}&limit=3`),
-      api.get<WrongBook>(`/practice/wrongbook?user_key=${key}`),
-      api.get<{ items: PracticeAttemptRow[] }>(`/practice/attempts?user_key=${key}&limit=100`),
-      api.get<{ items: AnalyticsConcept[] }>(`/analytics/concepts?user_key=${key}`),
-    ])
-    plan.value = p
-    wrongbook.value = w
-    attempts.value = a.items ?? []
-    concepts.value = c.items ?? []
-  } catch {
-    plan.value = null
-    wrongbook.value = null
-    attempts.value = []
-    concepts.value = []
-  }
-  try {
-    trend.value = await api.get<LearningTrend>(`/learning/trend?user_key=${key}&days=14`)
-  } catch {
-    trend.value = null
+  const uq = key ? `user_key=${key}` : ''
+  const uqAmp = uq ? `&${uq}` : ''
+  const uqMark = uq ? `?${uq}` : ''
+  loadError.value = ''
+
+  const [pRes, wRes, cRes, sRes, t14Res, t30Res] = await Promise.allSettled([
+    api.get<LearningPlan>(`/learning/next?limit=3${uqAmp}`),
+    api.get<WrongBook>(`/practice/wrongbook${uqMark}`),
+    api.get<{ items: AnalyticsConcept[] }>(`/analytics/concepts${uqMark}`),
+    api.get<PracticeStatsDto>(`/practice/stats${uqMark}`),
+    api.get<LearningTrend>(`/learning/trend?days=14${uqAmp}`),
+    api.get<LearningTrend>(`/learning/trend?days=30${uqAmp}`),
+  ])
+
+  plan.value = pRes.status === 'fulfilled' ? pRes.value : null
+  wrongbook.value = wRes.status === 'fulfilled' ? wRes.value : null
+  concepts.value = cRes.status === 'fulfilled' ? cRes.value.items ?? [] : []
+  totalStats.value = sRes.status === 'fulfilled' ? sRes.value : null
+  trend.value = t14Res.status === 'fulfilled' ? t14Res.value : null
+  trend30.value = t30Res.status === 'fulfilled' ? t30Res.value : null
+
+  if (pRes.status === 'rejected' && sRes.status === 'rejected') {
+    loadError.value = '学习报告暂时无法加载，请确认服务正常后重试。'
   }
 }
 
 onMounted(load)
 watch(currentKey, load)
 
-const DAY = 86400000
-const todayStart = (() => {
-  const d = new Date()
-  d.setHours(0, 0, 0, 0)
-  return d
-})()
-
-const dayKey = (d: Date) =>
-  `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
-
 const rangeDays = computed(() => (range.value === 'week' ? 7 : 30))
-const rangeStart = computed(() => new Date(todayStart.getTime() - (rangeDays.value - 1) * DAY))
 
-const scoped = computed(() =>
-  attempts.value.filter((a) => new Date(a.created_at).getTime() >= rangeStart.value.getTime()),
-)
+const totalAttempts = computed(() => totalStats.value?.total ?? 0)
 
-const scopedCorrect = computed(() => scoped.value.filter((a) => a.correct).length)
+const scopedItems = computed(() => {
+  const items = trend30.value?.items ?? []
+  return range.value === 'week' ? items.slice(-7) : items
+})
+
+const scopedCount = computed(() => scopedItems.value.reduce((sum, day) => sum + day.attempts, 0))
+const scopedCorrect = computed(() => scopedItems.value.reduce((sum, day) => sum + day.correct, 0))
 const scopedRate = computed(() =>
-  scoped.value.length ? Math.round((scopedCorrect.value / scoped.value.length) * 100) : 0,
+  scopedCount.value ? Math.round((scopedCorrect.value / scopedCount.value) * 100) : 0,
 )
 const scopedLabel = computed(() => (range.value === 'week' ? '本周练习' : '本月练习'))
 
@@ -99,26 +97,20 @@ const masteryRate = computed(() =>
 )
 
 const dailySeries = computed(() => {
-  const map = new Map<string, number>()
-  for (const a of attempts.value) {
-    const d = new Date(a.created_at)
-    const key = dayKey(d)
-    map.set(key, (map.get(key) ?? 0) + 1)
-  }
+  const items = trend30.value?.items ?? []
   if (range.value === 'week') {
-    return Array.from({ length: 7 }, (_, i) => {
-      const d = new Date(todayStart.getTime() - (6 - i) * DAY)
-      return { label: `${d.getMonth() + 1}/${d.getDate()}`, value: map.get(dayKey(d)) ?? 0 }
+    return items.slice(-7).map((item) => {
+      const [, m, d] = item.date.split('-')
+      return { label: `${Number(m)}/${Number(d)}`, value: item.attempts }
     })
   }
+  const last28 = items.slice(-28)
   return Array.from({ length: 4 }, (_, i) => {
-    const end = new Date(todayStart.getTime() - (3 - i) * 7 * DAY + DAY - 1)
-    const start = new Date(todayStart.getTime() - (4 - i) * 7 * DAY)
-    const value = attempts.value.filter((a) => {
-      const t = new Date(a.created_at).getTime()
-      return t >= start.getTime() && t <= end.getTime()
-    }).length
-    return { label: `第 ${i + 1} 周`, value }
+    const slice = last28.slice(i * 7, (i + 1) * 7)
+    return {
+      label: `第 ${i + 1} 周`,
+      value: slice.reduce((sum, day) => sum + day.attempts, 0),
+    }
   })
 })
 
@@ -143,18 +135,16 @@ const weakPoints = computed(() =>
     })),
 )
 
-const activeDays = computed(() => {
-  const set = new Set<string>()
-  for (const a of attempts.value) set.add(dayKey(new Date(a.created_at)))
-  return set.size
-})
+const activeDays = computed(() =>
+  (trend30.value?.items ?? []).filter((day) => day.attempts > 0).length,
+)
 
 const summaryText = computed(() => {
-  if (!attempts.value.length) {
+  if (!totalAttempts.value) {
     return '还没有练习记录。先做一组题，这里会自动生成你的学习小结。'
   }
   const weak = weakPoints.value.map((w) => `${w.label}（${w.rate}%）`).join('、')
-  const head = `近 ${rangeDays.value} 天完成 ${scoped.value.length} 题，正确率 ${scopedRate.value}%；累计覆盖 ${plan.value?.summary.covered ?? 0}/${plan.value?.summary.total ?? 0} 个知识点。`
+  const head = `近 ${rangeDays.value} 天完成 ${scopedCount.value} 题，正确率 ${scopedRate.value}%；累计覆盖 ${plan.value?.summary.covered ?? 0}/${plan.value?.summary.total ?? 0} 个知识点。`
   return weak ? `${head} 当前最该补的是 ${weak}。` : `${head} 没有明显薄弱点，可以往没练过的概念推进。`
 })
 
@@ -232,6 +222,20 @@ function retry(conceptId: string | null) {
       </div>
     </div>
 
+    <div
+      v-if="loadError"
+      class="mt-4 flex items-center justify-between gap-3 rounded-2xl border border-warn/35 bg-warn/8 px-4 py-3 text-[11.5px] text-warn"
+    >
+      <span>{{ loadError }}</span>
+      <button
+        class="pill-btn h-7 border border-warn/30 bg-surface px-2.5 text-[10.5px] text-subink hover:text-ink"
+        @click="load"
+      >
+        <RefreshCw :size="11" />
+        重试
+      </button>
+    </div>
+
     <section class="surface mt-4 grid grid-cols-2 divide-line sm:mt-5 md:grid-cols-4 md:divide-x">
       <div class="px-4 py-3.5 sm:px-5 sm:py-4">
         <div class="flex items-center gap-1.5 text-[10px] text-muted">
@@ -239,7 +243,7 @@ function retry(conceptId: string | null) {
           {{ scopedLabel }}
         </div>
         <div class="mt-2 flex items-end gap-2">
-          <span class="text-[24px] font-semibold leading-none tracking-[-0.02em]">{{ scoped.length }}</span>
+          <span class="text-[24px] font-semibold leading-none tracking-[-0.02em]">{{ scopedCount }}</span>
           <span class="mb-0.5 flex items-center gap-0.5 text-[9.5px] text-success">
             <TrendingUp :size="10" />
             {{ scopedRate }}% 正确
@@ -253,9 +257,9 @@ function retry(conceptId: string | null) {
         </div>
         <div class="mt-2 flex items-end gap-2">
           <span class="text-[24px] font-semibold leading-none tracking-[-0.02em]">
-            {{ plan?.summary.accuracy ?? 0 }}%
+            {{ totalStats?.rate ?? plan?.summary.accuracy ?? 0 }}%
           </span>
-          <span class="mb-0.5 text-[9.5px] text-muted">共 {{ attempts.length }} 次作答</span>
+          <span class="mb-0.5 text-[9.5px] text-muted">共 {{ totalAttempts }} 次作答</span>
         </div>
       </div>
       <div class="px-4 py-3.5 sm:px-5 sm:py-4">
@@ -531,19 +535,52 @@ function retry(conceptId: string | null) {
           </div>
         </section>
 
+        <section class="surface overflow-hidden">
+          <header class="flex items-center justify-between border-b border-line px-4 py-3">
+            <div class="flex items-center gap-1.5">
+              <ClipboardList :size="13" class="text-muted" />
+              <h2 class="text-[11.5px] font-medium">作业成绩</h2>
+            </div>
+            <RouterLink to="/assignments" class="text-[10px] text-muted hover:text-ink">全部作业</RouterLink>
+          </header>
+          <div class="p-4">
+            <div v-if="!totalStats?.assignment_summary?.submitted" class="py-2 text-center text-[10.5px] text-muted">
+              还没有作业提交记录，批改结果会自动并入掌握度统计。
+            </div>
+            <div v-else class="grid grid-cols-3 gap-2 text-center">
+              <div class="rounded-xl bg-tint-soft px-2 py-2.5">
+                <p class="text-[9.5px] text-muted">已提交</p>
+                <p class="mt-1 text-[16px] font-semibold leading-none">{{ totalStats.assignment_summary.submitted }}</p>
+              </div>
+              <div class="rounded-xl bg-tint-soft px-2 py-2.5">
+                <p class="text-[9.5px] text-muted">平均得分率</p>
+                <p class="mt-1 text-[16px] font-semibold leading-none text-brand">
+                  {{ totalStats.assignment_summary.graded ? totalStats.assignment_summary.avg_rate + '%' : '待批' }}
+                </p>
+              </div>
+              <div class="rounded-xl bg-tint-soft px-2 py-2.5">
+                <p class="text-[9.5px] text-muted">累计得分</p>
+                <p class="mt-1 font-mono text-[13px] font-semibold leading-none">
+                  {{ totalStats.assignment_summary.total_score }}/{{ totalStats.assignment_summary.total_max }}
+                </p>
+              </div>
+            </div>
+          </div>
+        </section>
+
         <section class="surface p-4">
           <h2 class="text-[11.5px] font-medium">我的记录</h2>
           <div class="mt-3 flex flex-col gap-2.5">
             <div class="flex items-center justify-between gap-2 border-b border-line pb-2.5">
               <span class="text-[10.5px] text-subink">累计作答</span>
-              <span class="shrink-0 text-[9px] text-muted">{{ attempts.length }} 次</span>
+              <span class="shrink-0 text-[9px] text-muted">{{ totalAttempts }} 次</span>
             </div>
             <div class="flex items-center justify-between gap-2 border-b border-line pb-2.5">
               <span class="text-[10.5px] text-subink">练过的概念</span>
               <span class="shrink-0 text-[9px] text-muted">{{ plan?.summary.covered ?? 0 }} 个</span>
             </div>
             <div class="flex items-center justify-between gap-2 border-b border-line pb-2.5">
-              <span class="text-[10.5px] text-subink">活跃天数</span>
+              <span class="text-[10.5px] text-subink">近 30 天活跃</span>
               <span class="shrink-0 text-[9px] text-muted">{{ activeDays }} 天</span>
             </div>
             <div class="flex items-center justify-between gap-2">
