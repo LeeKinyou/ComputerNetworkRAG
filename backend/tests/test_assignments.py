@@ -153,6 +153,15 @@ async def test_teacher_patch_recalculates_total(no_llm):
         assert body["source"] == "teacher"
         assert body["items"][0]["source"] == "teacher"
         assert body["items"][0]["feedback"].startswith("过程基本正确")
+        assert body["items"][0]["concept_id"] == "c_tcp"
+        assert body["items"][0]["concept_title"] == "TCP"
+
+        comment_patch = await client.patch(
+            f"/api/v2/submissions/{submission['submission_id']}",
+            json={"overall_comment": "整体思路清晰，注意补齐序号同步步骤。"},
+        )
+        assert comment_patch.status_code == 200
+        assert comment_patch.json()["overall_comment"] == "整体思路清晰，注意补齐序号同步步骤。"
 
         over = await client.patch(
             f"/api/v2/submissions/{submission['submission_id']}/items/{item_ids[0]}",

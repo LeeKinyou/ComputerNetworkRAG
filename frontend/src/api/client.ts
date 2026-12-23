@@ -543,10 +543,12 @@ export interface SubmissionItemDto {
   ordinal: number
   type: string
   stem: string
+  concept_id?: string | null
+  concept_title?: string
   answer: string
   score: number
   max_score: number
-  verdict: 'correct' | 'partial' | 'wrong' | string
+  verdict: 'correct' | 'partial' | 'wrong' | 'pending' | string
   feedback: string
   points: GradedPoint[]
   source: string
@@ -569,6 +571,8 @@ export interface SubmissionDto {
   status: string
   score: number
   max_score: number
+  graded_max_score?: number
+  pending_count?: number
   source: string
   overall_comment: string
   error_code: string | null

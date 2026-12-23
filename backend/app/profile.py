@@ -11,7 +11,7 @@ from __future__ import annotations
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models import Attempt, Concept, Question
+from app.models import AssignmentItem, Attempt, Concept, Question, Submission, SubmissionItem
 from app.seed import COURSE_ID
 
 WEAK_THRESHOLD = 60
@@ -25,8 +25,9 @@ def summarize_concepts(
     concepts: list[dict],
     question_concepts: dict[str, str],
     attempts: list[dict],
+    extra_evidence: list[dict] | None = None,
 ) -> list[dict]:
-    """按 concept 聚合作答。入参都是普通 dict，方便测试与复用。"""
+    """按 concept 聚合作答（含可选的已批作业概念证据）。入参都是普通 dict，方便测试与复用。"""
     buckets: dict[str, dict[str, int]] = {}
     for attempt in attempts:
         concept_id = question_concepts.get(attempt["question_id"])
@@ -35,6 +36,14 @@ def summarize_concepts(
         bucket = buckets.setdefault(concept_id, {"total": 0, "correct": 0})
         bucket["total"] += 1
         if attempt.get("is_correct"):
+            bucket["correct"] += 1
+    for entry in extra_evidence or []:
+        concept_id = entry.get("concept_id")
+        if not concept_id:
+            continue
+        bucket = buckets.setdefault(concept_id, {"total": 0, "correct": 0})
+        bucket["total"] += 1
+        if entry.get("is_correct"):
             bucket["correct"] += 1
 
     items: list[dict] = []
@@ -146,5 +155,28 @@ async def build_profile(
         {"question_id": attempt.question_id, "is_correct": bool(attempt.is_correct)}
         for attempt in attempts
     ]
-    items = summarize_concepts(concept_rows, question_concepts, attempt_rows)
+    # 已批主观题作业（跳过待人工复核项）并入概念掌握信号，让作业成绩反哺画像与路径
+    sub_rows = (
+        await session.execute(
+            select(SubmissionItem, AssignmentItem.concept_id)
+            .join(Submission, SubmissionItem.submission_id == Submission.id)
+            .join(AssignmentItem, SubmissionItem.item_id == AssignmentItem.id)
+            .where(
+                Submission.course_id == course_id,
+                Submission.user_key == user_key,
+                Submission.status == "graded",
+                SubmissionItem.source != "pending",
+                AssignmentItem.concept_id.is_not(None),
+            )
+        )
+    ).all()
+    extra_evidence = [
+        {
+            "concept_id": concept_id,
+            "is_correct": bool(row.max_score and (row.score / row.max_score) >= 0.6),
+        }
+        for row, concept_id in sub_rows
+        if concept_id
+    ]
+    items = summarize_concepts(concept_rows, question_concepts, attempt_rows, extra_evidence)
     return build_profile_payload(items, user_key, course_id)

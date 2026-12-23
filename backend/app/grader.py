@@ -261,12 +261,12 @@ async def _call_vision(prompt: str, image_paths: list[Path]) -> str:
 
 
 def pending_result(item: dict) -> dict:
-    """只有照片又没有多模态端点时不硬判 0 分，标记待复核，避免误伤学生。"""
+    """只有照片又没有多模态端点时不硬判错题，标记待复核，避免误伤学生。"""
     max_score = max(1, int(item.get("score") or 10))
     return {
         "score": 0,
         "max_score": max_score,
-        "verdict": "wrong",
+        "verdict": "pending",
         "points": [],
         "feedback": "已收到作答照片，当前未配置图片识别模型，待教师复核",
         "source": "pending",
@@ -279,20 +279,26 @@ async def grade_item(item: dict, answer: str, image_paths: list[Path] | None = N
     """批一题：模型优先，两次解析失败或异常一律退回规则。"""
     answer = (answer or "").strip()
     images = image_paths or []
+    use_vision = bool(images and settings.vision_ready)
     if images and not settings.vision_ready and not answer:
         return pending_result(item)
     if not settings.llm_ready:
         return rule_grade(item, answer)
 
-    prompt = build_prompt(item, answer, has_image=bool(images))
+    prompt = build_prompt(item, answer, has_image=use_vision)
     last_error = ""
     for attempt in range(2):
         try:
-            if images:
+            if use_vision:
                 raw = await _call_vision(prompt, images)
             else:
                 raw = await _call_llm(prompt if attempt == 0 else prompt + "\n\n再次强调：只输出 JSON。")
-            return normalize(parse_payload(raw), item, source="vision" if images else "llm")
+            graded = normalize(parse_payload(raw), item, source="vision" if use_vision else "llm")
+            if images and not use_vision:
+                graded["needs_review"] = True
+                if "照片" not in graded["feedback"]:
+                    graded["feedback"] = f"{graded['feedback']}（附图待教师复核）"[:MAX_FEEDBACK]
+            return graded
         except Exception as exc:  # noqa: BLE001
             last_error = f"{type(exc).__name__}: {exc}"[:120]
 

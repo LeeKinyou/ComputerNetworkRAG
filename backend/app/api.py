@@ -144,6 +144,7 @@ async def health() -> dict:
         "db_backend": settings.db_backend,
         "auth_enabled": settings.auth_enabled,
         "llm_ready": settings.llm_ready,
+        "vision_ready": settings.vision_ready,
         "retriever_ready": retriever.ready,
         "vector_mode": retriever.vector_mode,
         "embedder": retriever.embedder_label,
@@ -1671,12 +1672,31 @@ async def practice_stats(
     ]
     by_chapter.sort(key=lambda item: item["rate"])
 
+    # 汇总该生作业完成与得分，供学习报告展示
+    subs = (
+        await session.execute(
+            select(Submission).where(Submission.course_id == course_id, Submission.user_key == user_key)
+        )
+    ).scalars().all()
+    graded_subs = [sub for sub in subs if sub.status == "graded" and sub.source != "pending"]
+    pending_subs = [sub for sub in subs if sub.status != "graded" or sub.source == "pending"]
+    asg_score = sum(sub.score for sub in graded_subs)
+    asg_max = sum(sub.max_score for sub in graded_subs)
+
     return {
         "total": total,
         "correct": correct,
         "rate": round(correct * 100 / total) if total else 0,
         "by_chapter": by_chapter,
         "wrong_questions": sorted(wrong_rows.values(), key=lambda item: item["wrong_count"], reverse=True)[:8],
+        "assignment_summary": {
+            "submitted": len(subs),
+            "graded": len(graded_subs),
+            "pending": len(pending_subs),
+            "total_score": asg_score,
+            "total_max": asg_max,
+            "avg_rate": round(asg_score * 100 / asg_max) if asg_max else 0,
+        },
     }
 
 
@@ -1963,15 +1983,21 @@ async def learning_next(
             )
             continue
 
-        if mine.status != "graded" or not mine.max_score:
+        if mine.status != "graded" or not mine.max_score or mine.source == "pending":
             continue
-        rate = round(mine.score * 100 / mine.max_score)
+        sub_rows = sub_rows_by_submission.get(mine.id, [])
+        graded_rows = [row for row in sub_rows if row.source != "pending"]
+        if not graded_rows:
+            continue
+        graded_max = sum(row.max_score for row in graded_rows)
+        graded_score = sum(row.score for row in graded_rows)
+        rate = round(graded_score * 100 / graded_max) if graded_max else 0
         if rate >= 60:
             continue
 
         items_map = {row.id: row for row in item_rows}
         weak_concepts: list[str] = []
-        for sub_row in sub_rows_by_submission.get(mine.id, []):
+        for sub_row in graded_rows:
             item = items_map.get(sub_row.item_id)
             if not item or not item.concept_id:
                 continue
@@ -2171,6 +2197,10 @@ class SubmissionItemPatch(BaseModel):
     feedback: str | None = Field(default=None, max_length=200)
 
 
+class SubmissionPatch(BaseModel):
+    overall_comment: str = Field(min_length=0, max_length=300)
+
+
 def _parse_due(value: str | None) -> datetime | None:
     if not value:
         return None
@@ -2261,7 +2291,20 @@ def _summarize_source(sources: list[str]) -> str:
     return "mixed"
 
 
-def _overall_comment(score: int, max_score: int, review_count: int, total: int) -> str:
+def _overall_comment(
+    score: int,
+    max_score: int,
+    review_count: int,
+    total: int,
+    pending_count: int = 0,
+    graded_max_score: int | None = None,
+) -> str:
+    if pending_count and pending_count >= total:
+        return f"共 {total} 题已收到作答照片，待教师人工批改"
+    if pending_count:
+        denom = graded_max_score if graded_max_score is not None else max_score
+        text = f"已评部分得分 {score}/{denom}，另有 {pending_count} 题待教师复核"
+        return text[:80]
     rate = round(score * 100 / max_score) if max_score else 0
     text = f"得分 {score}/{max_score}（{rate}%）"
     if review_count:
@@ -2304,11 +2347,17 @@ async def _persist_grade(
     submission.source = _summarize_source([result.get("source", "rule") for result in results])
     submission.status = "graded"
     submission.graded_at = utcnow()
+    pending_count = sum(1 for result in results if result.get("source") == "pending")
+    graded_max = sum(
+        item.score for item, result in zip(items, results) if result.get("source") != "pending"
+    )
     submission.overall_comment = _overall_comment(
         submission.score,
         submission.max_score,
         sum(1 for result in results if result.get("needs_review")),
         len(results),
+        pending_count=pending_count,
+        graded_max_score=graded_max,
     )
 
 
@@ -2374,7 +2423,20 @@ async def _submission_payload(session: AsyncSession, submission: Submission) -> 
         ).scalars().all()
     }
     ordered = sorted(rows, key=lambda row: item_rows.get(row.item_id).ordinal if row.item_id in item_rows else 0)
+    concept_ids = {
+        item.concept_id for item in item_rows.values() if item.concept_id
+    }
+    concept_titles: dict[str, str] = {}
+    if concept_ids:
+        concept_titles = {
+            row.id: row.title
+            for row in (
+                await session.execute(select(Concept).where(Concept.id.in_(concept_ids)))
+            ).scalars().all()
+        }
     profile = await _user_profile(session, submission.user_key)
+    pending_count = sum(1 for row in ordered if row.source == "pending")
+    graded_max_score = sum(row.max_score for row in ordered if row.source != "pending")
     return {
         "submission_id": submission.id,
         "assignment_id": submission.assignment_id,
@@ -2383,6 +2445,8 @@ async def _submission_payload(session: AsyncSession, submission: Submission) -> 
         "status": submission.status,
         "score": submission.score,
         "max_score": submission.max_score,
+        "graded_max_score": graded_max_score,
+        "pending_count": pending_count,
         "source": submission.source,
         "overall_comment": submission.overall_comment,
         "error_code": submission.error_code,
@@ -2394,6 +2458,10 @@ async def _submission_payload(session: AsyncSession, submission: Submission) -> 
                 "ordinal": item_rows[row.item_id].ordinal if row.item_id in item_rows else 0,
                 "type": item_rows[row.item_id].type if row.item_id in item_rows else "",
                 "stem": item_rows[row.item_id].stem if row.item_id in item_rows else "",
+                "concept_id": item_rows[row.item_id].concept_id if row.item_id in item_rows else None,
+                "concept_title": concept_titles.get(item_rows[row.item_id].concept_id or "", "")
+                if row.item_id in item_rows
+                else "",
                 "answer": row.answer_text,
                 "score": row.score,
                 "max_score": row.max_score,
@@ -2926,12 +2994,34 @@ async def patch_submission_item(
     submission.score = sum(entry.score for entry in rows)
     submission.max_score = sum(entry.max_score for entry in rows)
     submission.source = _summarize_source([entry.source for entry in rows])
+    pending_count = sum(1 for entry in rows if entry.source == "pending")
+    graded_max = sum(entry.max_score for entry in rows if entry.source != "pending")
     submission.overall_comment = _overall_comment(
         submission.score,
         submission.max_score,
         sum(1 for entry in rows if entry.needs_review),
         len(rows),
+        pending_count=pending_count,
+        graded_max_score=graded_max,
     )
+    submission.graded_at = utcnow()
+    await session.commit()
+    return await _submission_payload(session, submission)
+
+
+@router.patch("/submissions/{submission_id}")
+async def patch_submission(
+    submission_id: str,
+    payload: SubmissionPatch,
+    session: SessionDep,
+    request: Request,
+) -> dict:
+    """教师修改整份提交的总评。"""
+    _require_teacher_request(request)
+    submission = await session.get(Submission, submission_id)
+    if submission is None:
+        raise _fail(404, "SUBMISSION_NOT_FOUND", "提交不存在")
+    submission.overall_comment = payload.overall_comment.strip()[:300]
     submission.graded_at = utcnow()
     await session.commit()
     return await _submission_payload(session, submission)

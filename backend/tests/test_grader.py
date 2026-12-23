@@ -138,3 +138,29 @@ async def test_grade_item_falls_back_when_model_raises(monkeypatch):
     result = await grader.grade_item(SHORT_ITEM, GOOD_SHORT)
     assert result["source"] == "rule"
     assert result["fallback"] is True
+
+
+async def test_grade_item_text_plus_photo_without_vision_uses_llm_and_flags_review(monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "llm_api_key", "test-key")
+    monkeypatch.setattr(settings, "llm_vision_model", "")
+    monkeypatch.setattr(settings, "llm_vision_api_key", "")
+    photo = tmp_path / "ans.png"
+    photo.write_bytes(b"fake")
+
+    async def fake_llm(prompt: str) -> str:
+        return (
+            '{"score": 4, "points": [{"point": "确认接收", "hit": true},'
+            ' {"point": "同步序号", "hit": false}, {"point": "避免旧连接", "hit": false}],'
+            ' "feedback": "文字部分答出确认作用", "confidence": 0.85}'
+        )
+
+    async def fail_vision(*_args, **_kwargs) -> str:
+        raise AssertionError("未配视觉模型时不应调用 _call_vision")
+
+    monkeypatch.setattr(grader, "_call_llm", fake_llm)
+    monkeypatch.setattr(grader, "_call_vision", fail_vision)
+    result = await grader.grade_item(SHORT_ITEM, "客户端确认收到了", [photo])
+    assert result["source"] == "llm"
+    assert result["score"] == 4
+    assert result["needs_review"] is True
+    assert "附图" in result["feedback"]

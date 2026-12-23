@@ -75,11 +75,18 @@ async def test_upload_and_submit_photo_without_vision(no_vision):
         assert submit.status_code == 201
         result = submit.json()
         assert result["status"] == "graded"
+        assert result["pending_count"] == 1
+        assert result["graded_max_score"] == 0
         item = result["items"][0]
         assert item["source"] == "pending"
+        assert item["verdict"] == "pending"
         assert item["needs_review"] is True
         assert item["image_urls"] == [path]
         assert "待教师复核" in item["feedback"]
+
+        # 待人工批改的照片提交不应被误判为 0 分低分补练
+        plan = (await client.get("/api/v2/learning/next")).json()
+        assert all("得分率 0%" not in task.get("reason", "") for task in plan["tasks"])
 
 
 async def test_submit_photo_with_text_keeps_text_grading(no_vision):
