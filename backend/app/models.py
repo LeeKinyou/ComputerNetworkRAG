@@ -86,6 +86,11 @@ class Document(Base):
     size: Mapped[int] = mapped_column(Integer, default=0)
     status: Mapped[str] = mapped_column(String(16), default="ready")  # queued / parsing / ready / failed
     chunk_count: Mapped[int] = mapped_column(Integer, default=0)
+    # 上传文档抽取出的图谱主题名（为空时退回 title），只用于图谱里的文档分组
+    graph_topic: Mapped[str] = mapped_column(String(120), default="")
+    # 图谱抽取状态：idle / extracting / ready / empty / unavailable / failed
+    graph_status: Mapped[str] = mapped_column(String(16), default="idle")
+    graph_error: Mapped[str] = mapped_column(String(200), default="")
     error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
@@ -99,6 +104,49 @@ class Chunk(Base):
     section_path: Mapped[list] = mapped_column(JSON, default=list)
     page: Mapped[int | None] = mapped_column(Integer, nullable=True)
     text: Mapped[str] = mapped_column(Text)
+
+
+class DocumentConcept(Base):
+    """上传文档抽取出的知识点节点。
+
+    与课程预置的 Concept 分表存放：图谱接口把两者合并展示，但练习/学情等只统计
+    教研预置的概念，避免一份课件把掌握度统计撑出大量“未练”节点。
+    """
+
+    __tablename__ = "document_concepts"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    course_id: Mapped[str] = mapped_column(ForeignKey("courses.id", ondelete="CASCADE"), index=True)
+    document_id: Mapped[str] = mapped_column(
+        ForeignKey("documents.id", ondelete="CASCADE"), index=True
+    )
+    name: Mapped[str] = mapped_column(String(120))
+    node_kind: Mapped[str] = mapped_column(String(16), default="concept")  # module / topic / concept
+    group_name: Mapped[str] = mapped_column(String(80), default="")
+    description: Mapped[str] = mapped_column(Text, default="")
+    chunk_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    page: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    sort_order: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class DocumentConceptEdge(Base):
+    """上传文档抽取出的知识点关系。"""
+
+    __tablename__ = "document_concept_edges"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    course_id: Mapped[str] = mapped_column(ForeignKey("courses.id", ondelete="CASCADE"), index=True)
+    document_id: Mapped[str] = mapped_column(
+        ForeignKey("documents.id", ondelete="CASCADE"), index=True
+    )
+    source_id: Mapped[str] = mapped_column(
+        ForeignKey("document_concepts.id", ondelete="CASCADE"), index=True
+    )
+    target_id: Mapped[str] = mapped_column(
+        ForeignKey("document_concepts.id", ondelete="CASCADE"), index=True
+    )
+    kind: Mapped[str] = mapped_column(String(16), default="related")  # prerequisite / contains / related
 
 
 class ChatSession(Base):

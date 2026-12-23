@@ -120,6 +120,39 @@ async def test_teacher_only_endpoint_rejects_student(auth_on):
         assert (await client.get("/api/v2/analytics/students")).status_code == 200
 
 
+async def test_document_write_endpoints_require_teacher(auth_on):
+    async with api_harness() as (client, factory):
+        await seed_course(factory)
+
+        # 教师可上传文档
+        await login(client, "teacher", "teach-pass")
+        uploaded = await client.post(
+            "/api/v2/courses/course_cn/documents",
+            files={"file": ("lecture.md", "# 讲义\n\n子网掩码。".encode(), "text/markdown")},
+            data={"title": "教师讲义"},
+        )
+        assert uploaded.status_code == 201
+        doc_id = uploaded.json()["id"]
+
+        # 学生不可上传、重抽图谱或删除文档
+        await client.post("/api/v2/auth/logout")
+        await login(client, "stu_lin", "lin-pass")
+        assert (
+            await client.post(
+                "/api/v2/courses/course_cn/documents",
+                files={"file": ("stu.md", "# 学生\n\n内容。".encode(), "text/markdown")},
+            )
+        ).status_code == 403
+        assert (await client.post(f"/api/v2/documents/{doc_id}/graph")).status_code == 403
+        assert (await client.delete(f"/api/v2/documents/{doc_id}")).status_code == 403
+
+        # 教师可重抽图谱与删除
+        await client.post("/api/v2/auth/logout")
+        await login(client, "teacher", "teach-pass")
+        assert (await client.post(f"/api/v2/documents/{doc_id}/graph")).status_code == 200
+        assert (await client.delete(f"/api/v2/documents/{doc_id}")).status_code == 204
+
+
 async def test_logout_invalidates_session(auth_on):
     async with api_harness() as (client, factory):
         await seed_course(factory)

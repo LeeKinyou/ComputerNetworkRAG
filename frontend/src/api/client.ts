@@ -373,7 +373,19 @@ export interface DocumentSummary {
   chunk_count: number
   chapter_id: string | null
   citation_count: number
+  graph_node_count?: number
+  graph_topic?: string
+  graph_status?: 'idle' | 'extracting' | 'ready' | 'empty' | 'unavailable' | 'failed' | string
+  graph_error?: string
   created_at: string
+}
+
+export interface DocumentGraphResult {
+  status: 'extracting' | 'ready' | 'empty' | 'unavailable' | 'failed'
+  nodes: number
+  relations: number
+  topic?: string
+  message?: string
 }
 
 export interface DocumentCitationHit {
@@ -397,12 +409,20 @@ export interface DocumentCitations {
   items: DocumentCitationHit[]
 }
 
+export type GraphNodeKind = 'module' | 'topic' | 'concept'
+
 export interface GraphNodeDto {
   id: string
   name: string
   category: number
   desc: string
   chapter_id: string | null
+  source?: 'document'
+  document_id?: string
+  document_topic?: string
+  group?: string
+  node_kind?: GraphNodeKind
+  question_count?: number
 }
 
 export interface GraphLinkDto {
@@ -411,10 +431,19 @@ export interface GraphLinkDto {
   kind: 'prerequisite' | 'contains' | 'related'
 }
 
+export interface GraphChapterDto {
+  id: string
+  title: string
+  kind?: 'chapter' | 'document'
+  group?: string
+  document_id?: string
+  document_topic?: string
+}
+
 export interface GraphDto {
   nodes: GraphNodeDto[]
   links: GraphLinkDto[]
-  chapters: { id: string; title: string }[]
+  chapters: GraphChapterDto[]
 }
 
 /* ---------- 作业与批改 ---------- */

@@ -6,12 +6,18 @@ import { TooltipComponent } from 'echarts/components'
 import { CanvasRenderer } from 'echarts/renderers'
 import { useTheme } from '@/composables/useTheme'
 import type { GraphLink, GraphNode } from '@/mock/data'
-import { masteryLabel, masteryMap, type Mastery } from '@/mock/workbench'
+import { masteryLabel, type Mastery } from '@/mock/workbench'
 
 use([GraphChart, TooltipComponent, CanvasRenderer])
 
+type GraphNodeView = Omit<GraphNode, 'refs'> & {
+  refs?: unknown[]
+  node_kind?: string
+  question_count?: number
+}
+
 const props = defineProps<{
-  nodes: GraphNode[]
+  nodes: GraphNodeView[]
   links: GraphLink[]
   categories: { name: string }[]
   selectedId?: string | null
@@ -39,8 +45,15 @@ const CHAPTER_TONES = ['#5B7BD5', '#4C9AA8', '#7C6BC4', '#C08A4E', '#5F9E78', '#
 /** 掌握度只做描边，不再和章节抢填充色；两个颜色都比章节色更深更艳，任何底色上都分得清。 */
 const MASTERY_RING: Record<Mastery, string> = {
   mastered: '#1E7A55',
+  normal: '#3B71E8',
   weak: '#E2622B',
   new: '',
+}
+
+const NODE_KIND_LABEL: Record<string, string> = {
+  module: '模块',
+  topic: '主题',
+  concept: '知识点',
 }
 
 const theme = computed(() =>
@@ -67,7 +80,7 @@ const theme = computed(() =>
       },
 )
 
-const masteryOf = (id: string): Mastery => (props.mastery ?? masteryMap)[id] ?? 'new'
+const masteryOf = (id: string): Mastery => (props.mastery ?? {})[id] ?? 'new'
 
 const focus = computed(() => {
   if (!props.selectedId) return null
@@ -142,8 +155,8 @@ function computeLayout(fontSize: number, labelCap: number, labelOrder: string[])
   const h = Math.max(260, size.value.h || 600)
   const n = nodes.length
   const chapters = laneCount.value
-  const columnOf = (node: GraphNode) => Math.min(chapters - 1, Math.max(0, Number(node.category) || 0))
-  const degreeOf = (node: GraphNode) => Math.max(2, node.value ?? 2)
+  const columnOf = (node: GraphNodeView) => Math.min(chapters - 1, Math.max(0, Number(node.category) || 0))
+  const degreeOf = (node: GraphNodeView) => Math.max(2, node.value ?? 2)
   const sizeScale = Math.min(1.06, Math.max(0.7, Math.min(w, h) / 620))
 
   const radius: Record<string, number> = {}
@@ -364,8 +377,8 @@ function buildOption() {
   const labelCap = compact ? 84 : 100
 
   // 每章度数最高的几个概念挂常驻标签，其余靠悬停与右栏；顺序决定抢位置的优先级
-  const labelled: GraphNode[] = []
-  const perLane: Record<number, GraphNode[]> = {}
+  const labelled: GraphNodeView[] = []
+  const perLane: Record<number, GraphNodeView[]> = {}
   for (const node of props.nodes) {
     const key = Math.min(laneCount.value - 1, Math.max(0, Number(node.category) || 0))
     ;(perLane[key] ??= []).push(node)
@@ -398,7 +411,14 @@ function buildOption() {
         const id = p.data.id ?? ''
         const node = props.nodes.find((item) => item.id === id)
         const chapter = node ? props.categories[Number(node.category)]?.name ?? '' : ''
-        const state = masteryLabel[masteryOf(id)]
+        const kind = node?.node_kind ?? 'concept'
+        const questionCount = node?.question_count ?? 0
+        const state =
+          kind !== 'concept'
+            ? NODE_KIND_LABEL[kind] ?? '主题'
+            : questionCount > 0
+              ? masteryLabel[masteryOf(id)]
+              : '暂无配题'
         return [
           `<div style="font-weight:600;font-size:12.5px;line-height:1.3">${escapeHtml(p.data.name ?? '')}</div>`,
           `<div style="margin-top:4px;color:${t.tooltipDim};font-size:10.5px">${escapeHtml(chapter)} · ${escapeHtml(state)} · ${p.data.value ?? 0} 条关系</div>`,
@@ -421,9 +441,12 @@ function buildOption() {
           const position = layout.positions[node.id] ?? [0, 0]
           const active = !focus.value || focus.value.has(node.id)
           const isSelected = node.id === props.selectedId
-          const mastery = masteryOf(node.id)
+          const kind = node.node_kind ?? 'concept'
+          const questionCount = node.question_count ?? 0
+          const trackable = kind === 'concept' && questionCount > 0
+          const mastery = trackable ? masteryOf(node.id) : 'new'
           const tone = CHAPTER_TONES[Math.min(laneCount.value - 1, Math.max(0, Number(node.category) || 0)) % CHAPTER_TONES.length]
-          const ring = MASTERY_RING[mastery]
+          const ring = trackable ? MASTERY_RING[mastery] : ''
           const radius = layout.radius[node.id] ?? 12
           return {
             id: node.id,
@@ -450,8 +473,8 @@ function buildOption() {
                     ],
               },
               borderColor: isSelected ? t.accent : ring,
-              borderWidth: isSelected ? 3 : mastery === 'new' ? 0 : 2.2,
-              shadowBlur: isSelected ? 20 : mastery === 'weak' ? 13 : 0,
+              borderWidth: isSelected ? 3 : trackable && mastery !== 'new' ? 2.2 : 0,
+              shadowBlur: isSelected ? 20 : trackable && mastery === 'weak' ? 13 : 0,
               shadowColor: isSelected ? 'rgba(47,107,255,0.4)' : 'rgba(226,98,43,0.45)',
               // 选中只做轻微压暗：整张网始终是全色的，不然一进页面就像蒙了层雾
               opacity: active ? 1 : 0.62,

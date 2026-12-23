@@ -1,6 +1,6 @@
 export type TaskStatus = 'running' | 'waiting_approval' | 'done' | 'failed'
 export type TaskMode = 'rag' | 'agent'
-export type Mastery = 'mastered' | 'weak' | 'new'
+export type Mastery = 'mastered' | 'normal' | 'weak' | 'new'
 export type ArtifactKind = 'calc' | 'answer' | 'table' | 'note' | 'quiz' | 'graph'
 
 export interface TaskStep {
@@ -119,6 +119,7 @@ export const masteryMap: Record<string, Mastery> = {
 
 export const masteryLabel: Record<Mastery, string> = {
   mastered: '已掌握',
+  normal: '一般',
   weak: '薄弱',
   new: '未学',
 }

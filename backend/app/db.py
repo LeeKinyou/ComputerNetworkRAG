@@ -88,6 +88,32 @@ def _ensure_columns(connection) -> None:
         columns = {column["name"] for column in inspector.get_columns("submission_items")}
         if "image_paths" not in columns:
             connection.execute(text("ALTER TABLE submission_items ADD COLUMN image_paths TEXT DEFAULT ''"))
+    if "documents" in tables:
+        columns = {column["name"] for column in inspector.get_columns("documents")}
+        if "graph_topic" not in columns:
+            connection.execute(
+                text("ALTER TABLE documents ADD COLUMN graph_topic VARCHAR(120) DEFAULT ''")
+            )
+        if "graph_status" not in columns:
+            connection.execute(
+                text("ALTER TABLE documents ADD COLUMN graph_status VARCHAR(16) DEFAULT 'idle'")
+            )
+        if "graph_error" not in columns:
+            connection.execute(
+                text("ALTER TABLE documents ADD COLUMN graph_error VARCHAR(200) DEFAULT ''")
+            )
+    if "document_concepts" in tables:
+        columns = {column["name"] for column in inspector.get_columns("document_concepts")}
+        if "group_name" not in columns:
+            connection.execute(
+                text("ALTER TABLE document_concepts ADD COLUMN group_name VARCHAR(80) DEFAULT ''")
+            )
+        if "node_kind" not in columns:
+            connection.execute(
+                text(
+                    "ALTER TABLE document_concepts ADD COLUMN node_kind VARCHAR(16) DEFAULT 'concept'"
+                )
+            )
 
 
 def _sync_run_owner(connection) -> None:

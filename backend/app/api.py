@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import random
 import uuid
@@ -30,6 +31,15 @@ from app.auth import (
 )
 from app.config import settings
 from app.db import get_session
+from app.doc_graph import (
+    DEFAULT_GROUP,
+    DEFAULT_NODE_KIND,
+    clear_document_graph,
+    concept_key,
+    extract_document_graph,
+    normalize_node_kind,
+    run_document_graph_task,
+)
 from app.ingest import IngestError, ingest_document
 from app.assignment_import import AssignmentImportError, parse_assignment_text
 from app.grader import grade_item, pending_result, rule_grade
@@ -44,6 +54,8 @@ from app.models import (
     ConceptEdge,
     Course,
     Document,
+    DocumentConcept,
+    DocumentConceptEdge,
     Message,
     Question,
     Run,
@@ -111,6 +123,17 @@ def _require_owner(row, user_key: str, message: str) -> None:
     """按 id 读/写的接口统一在这里校验归属：不匹配一律 404，不暴露对象是否存在。"""
     if row is None or _owner_of(row) != user_key:
         raise _fail(404, "NOT_FOUND", message)
+
+
+def _is_teacher(request: Request) -> bool:
+    """AUTH_ENABLED=false 的本地演示按教师权限处理，便于单机走通全流程。"""
+    account = current_account(request)
+    return account is None or account.role == "teacher"
+
+
+def _require_teacher_request(request: Request, message: str = "仅教师可执行该操作") -> None:
+    if not _is_teacher(request):
+        raise _fail(403, "FORBIDDEN", message)
 
 
 @router.get("/health")
@@ -269,21 +292,167 @@ async def course_graph(course_id: str, session: SessionDep) -> dict:
     edges = (
         await session.execute(select(ConceptEdge).where(ConceptEdge.course_id == course_id))
     ).scalars().all()
+    question_counts = dict(
+        (
+            await session.execute(
+                select(Question.concept_id, func.count(Question.id))
+                .where(Question.course_id == course_id, Question.concept_id.is_not(None))
+                .group_by(Question.concept_id)
+            )
+        ).all()
+    )
+    nodes = [
+        {
+            "id": c.id,
+            "name": c.title,
+            "category": chapter_order.get(c.chapter_id or "", 0),
+            "desc": c.description,
+            "chapter_id": c.chapter_id,
+            "node_kind": "concept",
+            "question_count": int(question_counts.get(c.id, 0)),
+        }
+        for c in concepts
+    ]
+    links = [{"source": e.source_id, "target": e.target_id, "kind": e.kind} for e in edges]
+    graph_chapters = [{"id": c.id, "title": c.title, "kind": "chapter"} for c in chapters]
+
+    # 上传文档抽取出的知识点：按「文档 + 语义分组(group_name)」在章节列表末尾追加彩色虚拟分组
+    doc_concepts = (
+        await session.execute(
+            select(DocumentConcept)
+            .where(DocumentConcept.course_id == course_id)
+            .order_by(DocumentConcept.document_id, DocumentConcept.sort_order)
+        )
+    ).scalars().all()
+    if doc_concepts:
+        doc_ids = list(dict.fromkeys(row.document_id for row in doc_concepts))
+        docs = (
+            await session.execute(
+                select(Document).where(Document.id.in_(doc_ids)).order_by(Document.created_at)
+            )
+        ).scalars().all()
+        by_doc: dict[str, list[DocumentConcept]] = {}
+        for row in doc_concepts:
+            by_doc.setdefault(row.document_id, []).append(row)
+        doc_group_index: dict[tuple[str, str], int] = {}
+        doc_topics: dict[str, str] = {}
+        for document in docs:
+            topic = document.graph_topic or document.title or "上传文档"
+            doc_topics[document.id] = topic
+            rows = by_doc.get(document.id, [])
+            groups = list(dict.fromkeys((row.group_name or DEFAULT_GROUP) for row in rows))
+            for group in groups:
+                doc_group_index[(document.id, group)] = len(graph_chapters)
+                graph_chapters.append(
+                    {
+                        "id": _doc_graph_chapter_id(document.id, group),
+                        "title": group,
+                        "kind": "document",
+                        "group": group,
+                        "document_id": document.id,
+                        "document_topic": topic,
+                    }
+                )
+            for row in rows:
+                group = row.group_name or DEFAULT_GROUP
+                nodes.append(
+                    {
+                        "id": row.id,
+                        "name": row.name,
+                        "category": doc_group_index.get((document.id, group), len(chapters)),
+                        "desc": row.description,
+                        "chapter_id": _doc_graph_chapter_id(document.id, group),
+                        "source": "document",
+                        "document_id": document.id,
+                        "document_topic": topic,
+                        "group": group,
+                        "node_kind": normalize_node_kind(row.node_kind),
+                        "question_count": 0,
+                    }
+                )
+        doc_edges = (
+            await session.execute(
+                select(DocumentConceptEdge).where(DocumentConceptEdge.course_id == course_id)
+            )
+        ).scalars().all()
+        links.extend(
+            {"source": e.source_id, "target": e.target_id, "kind": e.kind} for e in doc_edges
+        )
+
+    return {"nodes": nodes, "links": links, "chapters": graph_chapters}
+
+
+def _doc_graph_chapter_id(document_id: str, group: str = "") -> str:
+    if not group:
+        return f"docgraph:{document_id}"
+    digest = hashlib.md5(group.encode("utf-8")).hexdigest()[:6]
+    return f"docgraph:{document_id}:{digest}"
+
+
+async def _document_concept_detail(session: SessionDep, concept: DocumentConcept) -> dict:
+    """文档抽取知识点的详情：出处直接取所属文档里包含该名称的分块。"""
+    document = await session.get(Document, concept.document_id)
+    doc_concepts = (
+        await session.execute(
+            select(DocumentConcept).where(DocumentConcept.document_id == concept.document_id)
+        )
+    ).scalars().all()
+    names = {row.id: row.name for row in doc_concepts}
+    edges = (
+        await session.execute(
+            select(DocumentConceptEdge).where(
+                (DocumentConceptEdge.source_id == concept.id)
+                | (DocumentConceptEdge.target_id == concept.id)
+            )
+        )
+    ).scalars().all()
+    chunks = (
+        await session.execute(
+            select(Chunk)
+            .where(Chunk.document_id == concept.document_id)
+            .order_by(Chunk.ordinal)
+        )
+    ).scalars().all()
+    needle = concept_key(concept.name)
+    picked = [chunk for chunk in chunks if chunk.id == concept.chunk_id]
+    if not picked and needle:
+        picked = [
+            chunk
+            for chunk in chunks
+            if needle
+            in concept_key(" ".join(str(part) for part in (chunk.section_path or [])) + " " + chunk.text)
+        ]
+    if not picked:
+        picked = chunks[:2]
+    sources = [
+        {
+            "document_id": concept.document_id,
+            "chunk_id": chunk.id,
+            "title": (document.graph_topic or document.title) if document else "上传文档",
+            "locator": {"section_path": chunk.section_path or [], "page": chunk.page},
+            "excerpt": chunk.text[:200],
+        }
+        for chunk in picked[:2]
+    ]
+    question_count = await session.scalar(
+        select(func.count(Question.id)).where(Question.concept_id == concept.id)
+    )
     return {
-        "nodes": [
-            {
-                "id": c.id,
-                "name": c.title,
-                "category": chapter_order.get(c.chapter_id or "", 0),
-                "desc": c.description,
-                "chapter_id": c.chapter_id,
-            }
-            for c in concepts
+        "id": concept.id,
+        "title": concept.name,
+        "description": concept.description,
+        "chapter_id": _doc_graph_chapter_id(concept.document_id, concept.group_name or DEFAULT_GROUP),
+        "group": concept.group_name or DEFAULT_GROUP,
+        "document_id": concept.document_id,
+        "document_topic": (document.graph_topic or document.title) if document else "上传文档",
+        "node_kind": normalize_node_kind(concept.node_kind),
+        "question_count": int(question_count or 0),
+        "edges": [
+            {"source": e.source_id, "target": e.target_id, "kind": e.kind}
+            for e in edges
+            if e.source_id in names and e.target_id in names
         ],
-        "links": [
-            {"source": e.source_id, "target": e.target_id, "kind": e.kind} for e in edges
-        ],
-        "chapters": [{"id": c.id, "title": c.title} for c in chapters],
+        "sources": sources,
     }
 
 
@@ -291,7 +460,10 @@ async def course_graph(course_id: str, session: SessionDep) -> dict:
 async def concept_detail(concept_id: str, session: SessionDep) -> dict:
     result = await get_concept(session, concept_id)
     if result.status != "ok":
-        raise _fail(404, "NOT_FOUND", "知识点不存在")
+        doc_concept = await session.get(DocumentConcept, concept_id)
+        if doc_concept is None:
+            raise _fail(404, "NOT_FOUND", "知识点不存在")
+        return await _document_concept_detail(session, doc_concept)
     # 只在片段正文里真的出现概念名时才算出处，避免低分检索把无关章节塞给前端
     title = result.data["title"]
     related = [
@@ -299,7 +471,15 @@ async def concept_detail(concept_id: str, session: SessionDep) -> dict:
         for row in retriever.search(title, top_k=4)
         if title.lower() in f"{row.get('title', '')}{row.get('excerpt', '')}".lower()
     ][:2]
-    return {**result.data, "sources": related}
+    question_count = await session.scalar(
+        select(func.count(Question.id)).where(Question.concept_id == concept_id)
+    )
+    return {
+        **result.data,
+        "node_kind": DEFAULT_NODE_KIND,
+        "question_count": int(question_count or 0),
+        "sources": related,
+    }
 
 
 @router.get("/courses/{course_id}/documents")
@@ -323,6 +503,15 @@ async def list_documents(course_id: str, session: SessionDep) -> dict:
         }
         for doc_id in doc_ids - {""}:
             doc_hits[doc_id] += 1
+    graph_counts = dict(
+        (
+            await session.execute(
+                select(DocumentConcept.document_id, func.count(DocumentConcept.id))
+                .where(DocumentConcept.course_id == course_id)
+                .group_by(DocumentConcept.document_id)
+            )
+        ).all()
+    )
     return {
         "items": [
             {
@@ -335,6 +524,14 @@ async def list_documents(course_id: str, session: SessionDep) -> dict:
                 "chunk_count": d.chunk_count,
                 "chapter_id": d.chapter_id,
                 "citation_count": doc_hits.get(d.id, 0),
+                "graph_node_count": int(graph_counts.get(d.id, 0)),
+                "graph_topic": d.graph_topic or "",
+                "graph_status": (
+                    "ready"
+                    if int(graph_counts.get(d.id, 0)) > 0 and (d.graph_status or "idle") == "idle"
+                    else (d.graph_status or "idle")
+                ),
+                "graph_error": d.graph_error or "",
                 "created_at": iso(d.created_at),
             }
             for d in documents
@@ -343,14 +540,22 @@ async def list_documents(course_id: str, session: SessionDep) -> dict:
     }
 
 
+class DocumentPatch(BaseModel):
+    chapter_id: str | None = Field(default=None, max_length=36)
+    title: str | None = Field(default=None, min_length=1, max_length=200)
+
+
 @router.post("/courses/{course_id}/documents", status_code=201)
 async def upload_document(
     course_id: str,
+    request: Request,
     session: SessionDep,
     file: Annotated[UploadFile, File()],
     title: Annotated[str, Form()] = "",
     chapter_id: Annotated[str | None, Form()] = None,
+    async_graph: Annotated[bool, Form()] = False,
 ) -> dict:
+    _require_teacher_request(request, "仅教师可管理知识库")
     if course_id != COURSE_ID:
         raise _fail(404, "NOT_FOUND", "课程不存在")
     # 先按上限 +1 字节读，避免超大文件在校验前就整包进内存
@@ -371,23 +576,83 @@ async def upload_document(
     except IngestError as exc:
         raise _fail(422, exc.code, exc.message) from exc
     await retriever.refresh(session)
+    if async_graph:
+        if settings.llm_ready:
+            document.graph_status = "extracting"
+            document.graph_error = ""
+            await session.commit()
+            asyncio.create_task(run_document_graph_task(document.id))
+            graph = {
+                "status": "extracting",
+                "nodes": 0,
+                "relations": 0,
+                "message": "文档已入库并可检索，正在后台抽取知识图谱",
+            }
+        else:
+            msg = "未配置大模型，无法抽取知识图谱"
+            document.graph_status = "unavailable"
+            document.graph_error = msg
+            await session.commit()
+            graph = {"status": "unavailable", "nodes": 0, "relations": 0, "message": msg}
+    else:
+        # 同步模式：上传后立即抽取并入图谱；抽取失败不影响文档本身入库与检索
+        graph = await extract_document_graph(session, document)
     return {
         "id": document.id,
         "title": document.title,
+        "chapter_id": document.chapter_id,
         "status": document.status,
         "chunk_count": document.chunk_count,
+        "graph": graph,
     }
 
 
+@router.patch("/documents/{document_id}")
+async def update_document(
+    document_id: str,
+    payload: DocumentPatch,
+    request: Request,
+    session: SessionDep,
+) -> dict:
+    """更新文档章节归属或标题，并同步刷新检索器章节映射。"""
+    _require_teacher_request(request, "仅教师可管理知识库")
+    document = await session.get(Document, document_id)
+    if document is None:
+        raise _fail(404, "NOT_FOUND", "文档不存在")
+    if payload.chapter_id is not None:
+        document.chapter_id = payload.chapter_id or None
+    if payload.title is not None:
+        document.title = payload.title.strip()
+    await session.commit()
+    await retriever.refresh(session)
+    return {
+        "id": document.id,
+        "title": document.title,
+        "chapter_id": document.chapter_id,
+    }
+
+
+@router.post("/documents/{document_id}/graph")
+async def rebuild_document_graph(document_id: str, request: Request, session: SessionDep) -> dict:
+    """手动重抽/回填某份文档的知识图谱（幂等，整份替换旧结果）。"""
+    _require_teacher_request(request, "仅教师可管理知识库")
+    document = await session.get(Document, document_id)
+    if document is None:
+        raise _fail(404, "NOT_FOUND", "文档不存在")
+    return await extract_document_graph(session, document)
+
+
 @router.delete("/documents/{document_id}", status_code=204)
-async def delete_document(document_id: str, session: SessionDep) -> Response:
+async def delete_document(document_id: str, request: Request, session: SessionDep) -> Response:
+    _require_teacher_request(request, "仅教师可管理知识库")
     document = await session.get(Document, document_id)
     if document is None:
         raise _fail(404, "NOT_FOUND", "文档不存在")
     if document.id.startswith("doc_seed"):
         raise _fail(403, "FORBIDDEN", "预置文档不可删除")
-    # 显式清理分块：历史 SQLite 库可能未开启外键，不能只依赖 ON DELETE CASCADE
+    # 显式清理分块与文档抽取出的图谱：历史 SQLite 库可能未开启外键，不能只依赖级联
     await session.execute(delete(Chunk).where(Chunk.document_id == document_id))
+    await clear_document_graph(session, document_id)
     await session.delete(document)
     await session.commit()
     await retriever.refresh(session)
@@ -1753,17 +2018,6 @@ class AssignmentPatch(BaseModel):
 class SubmissionItemPatch(BaseModel):
     score: int | None = Field(default=None, ge=0, le=100)
     feedback: str | None = Field(default=None, max_length=200)
-
-
-def _is_teacher(request: Request) -> bool:
-    """AUTH_ENABLED=false 的本地演示按教师权限处理，便于单机走通全流程。"""
-    account = current_account(request)
-    return account is None or account.role == "teacher"
-
-
-def _require_teacher_request(request: Request) -> None:
-    if not _is_teacher(request):
-        raise _fail(403, "FORBIDDEN", "仅教师可操作作业")
 
 
 def _parse_due(value: str | None) -> datetime | None:

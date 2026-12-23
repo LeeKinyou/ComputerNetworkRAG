@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 import {
   BookMarked,
@@ -9,15 +9,20 @@ import {
   FileText,
   FileType2,
   Layers,
+  Loader2,
   Presentation,
   Quote,
   RefreshCw,
   Upload,
+  Waypoints,
 } from 'lucide-vue-next'
-import { ApiError, api, type DocumentCitations, type DocumentSummary } from '@/api/client'
+import { ApiError, api, type DocumentCitations, type DocumentGraphResult, type DocumentSummary } from '@/api/client'
+import { useAuth } from '@/composables/useAuth'
 
 const COURSE_ID = 'course_cn'
 const route = useRoute()
+const { user, authEnabled } = useAuth()
+const isTeacher = computed(() => user.value?.role === 'teacher' || !authEnabled.value)
 
 interface DocRow {
   id: string
@@ -26,6 +31,11 @@ interface DocRow {
   size: string
   status: string
   chunkCount: number
+  graphNodes: number
+  graphTopic: string
+  graphStatus: string
+  graphError: string
+  chapterId: string
   chapter: string
   updated: string
   citations: number
@@ -54,6 +64,8 @@ const statusTone: Record<string, string> = {
 
 const docList = ref<DocRow[]>([])
 const chapters = ref<{ id: string; title: string }[]>([])
+const uploadChapterId = ref('')
+const savingChapter = ref(false)
 const selectedId = ref('')
 const chunkList = ref<{ id: string; text: string; topic: string; score: number }[]>([])
 const citationInfo = ref<DocumentCitations | null>(null)
@@ -61,10 +73,12 @@ const citationsLoading = ref(false)
 // 从问答页「引用原文 → 定位」跳过来时，高亮这一段切片
 const highlightChunk = ref('')
 const uploading = ref(false)
+const extractingGraph = ref(false)
 const deleting = ref(false)
 const loading = ref(true)
 const notice = ref('')
 const fileInput = ref<HTMLInputElement | null>(null)
+let pollTimer: number | undefined
 
 const EMPTY_DOC: DocRow = {
   id: '',
@@ -73,6 +87,11 @@ const EMPTY_DOC: DocRow = {
   size: '—',
   status: 'ready',
   chunkCount: 0,
+  graphNodes: 0,
+  graphTopic: '',
+  graphStatus: 'idle',
+  graphError: '',
+  chapterId: '',
   chapter: '—',
   updated: '—',
   citations: 0,
@@ -117,6 +136,11 @@ function mapDoc(item: DocumentSummary): DocRow {
     size: formatSize(item.size),
     status: item.status === 'failed' ? 'failed' : item.status === 'parsing' ? 'parsing' : 'ready',
     chunkCount: item.chunk_count,
+    graphNodes: item.graph_node_count ?? 0,
+    graphTopic: item.graph_topic ?? '',
+    graphStatus: item.graph_status ?? 'idle',
+    graphError: item.graph_error ?? '',
+    chapterId: item.chapter_id ?? '',
     chapter: chapter?.title ?? '未挂章节',
     updated: formatDay(item.created_at),
     citations: item.citation_count ?? 0,
@@ -129,8 +153,20 @@ function mapDoc(item: DocumentSummary): DocRow {
   }
 }
 
-async function loadDocs() {
-  loading.value = true
+function syncPolling() {
+  const hasExtracting = docList.value.some((doc) => doc.graphStatus === 'extracting')
+  if (hasExtracting && !pollTimer) {
+    pollTimer = window.setInterval(() => {
+      void loadDocs(true)
+    }, 2500)
+  } else if (!hasExtracting && pollTimer) {
+    window.clearInterval(pollTimer)
+    pollTimer = undefined
+  }
+}
+
+async function loadDocs(silent = false) {
+  if (!silent) loading.value = true
   try {
     const [documents, chapterList] = await Promise.all([
       api.get<{ items: DocumentSummary[] }>(`/courses/${COURSE_ID}/documents`),
@@ -145,11 +181,12 @@ async function loadDocs() {
     } else if (!selectedId.value || !docList.value.some((item) => item.id === selectedId.value)) {
       selectedId.value = docList.value[0]?.id ?? ''
     }
-    notice.value = ''
+    if (!silent) notice.value = ''
+    syncPolling()
   } catch (error) {
-    notice.value = error instanceof ApiError ? error.message : '知识库加载失败'
+    if (!silent) notice.value = error instanceof ApiError ? error.message : '知识库加载失败'
   } finally {
-    loading.value = false
+    if (!silent) loading.value = false
   }
 }
 
@@ -208,6 +245,18 @@ function pickFile() {
   fileInput.value?.click()
 }
 
+function graphNotice(prefix: string, graph?: DocumentGraphResult): string {
+  if (!graph) return `${prefix} 已入库`
+  if (graph.status === 'extracting') {
+    return `${prefix} 已入库并可检索，正在后台抽取知识图谱…`
+  }
+  if (graph.status === 'ready') {
+    return `${prefix} 已入库，图谱新增 ${graph.nodes} 个节点、${graph.relations} 条关系`
+  }
+  const reason = graph.message ?? (graph.status === 'empty' ? '文档中没有可用节点' : '可稍后重试')
+  return `${prefix} 已入库；图谱未生成（${reason}）`
+}
+
 async function onFile(event: Event) {
   const target = event.target as HTMLInputElement
   const file = target.files?.[0]
@@ -218,9 +267,15 @@ async function onFile(event: Event) {
     const form = new FormData()
     form.append('file', file)
     form.append('title', file.name.replace(/\.[^.]+$/, ''))
-    await api.upload(`/courses/${COURSE_ID}/documents`, form)
+    form.append('async_graph', 'true')
+    if (uploadChapterId.value) form.append('chapter_id', uploadChapterId.value)
+    const result = await api.upload<{ id: string; graph?: DocumentGraphResult }>(
+      `/courses/${COURSE_ID}/documents`,
+      form,
+    )
     await loadDocs()
-    notice.value = `${file.name} 已入库`
+    if (result?.id) selectedId.value = result.id
+    notice.value = graphNotice(file.name, result?.graph)
   } catch (error) {
     notice.value =
       error instanceof ApiError
@@ -230,6 +285,38 @@ async function onFile(event: Event) {
   } finally {
     uploading.value = false
     target.value = ''
+  }
+}
+
+async function updateChapter(event: Event) {
+  const doc = selected.value
+  if (!doc.id || !isTeacher.value || savingChapter.value) return
+  const nextChapterId = (event.target as HTMLSelectElement).value
+  savingChapter.value = true
+  try {
+    await api.patch(`/documents/${doc.id}`, { chapter_id: nextChapterId })
+    await loadDocs(true)
+    notice.value = `已更新《${doc.title}》的所属章节`
+  } catch (error) {
+    notice.value = error instanceof ApiError ? error.message : '更新章节失败'
+  } finally {
+    savingChapter.value = false
+  }
+}
+
+async function reextractGraph() {
+  const doc = selected.value
+  if (!doc.id || doc.id.startsWith('doc_seed')) return
+  extractingGraph.value = true
+  notice.value = ''
+  try {
+    const result = await api.post<DocumentGraphResult>(`/documents/${doc.id}/graph`, {})
+    await loadDocs()
+    notice.value = graphNotice(`《${doc.title}》`, result)
+  } catch (error) {
+    notice.value = error instanceof ApiError ? error.message : '图谱抽取失败'
+  } finally {
+    extractingGraph.value = false
   }
 }
 
@@ -268,6 +355,13 @@ onMounted(() => {
     void loadCitations()
   })
 })
+
+onUnmounted(() => {
+  if (pollTimer) {
+    window.clearInterval(pollTimer)
+    pollTimer = undefined
+  }
+})
 </script>
 
 <template>
@@ -276,15 +370,33 @@ onMounted(() => {
       <div>
         <h1 class="text-[26px] font-semibold leading-tight tracking-[-0.025em]">知识库</h1>
       </div>
-      <button
-        class="pill-btn h-9 bg-ink pl-3.5 text-canvas hover:opacity-90 disabled:opacity-50"
-        :disabled="uploading"
-        @click="pickFile"
+      <div v-if="isTeacher" class="flex flex-wrap items-center gap-2">
+        <select
+          v-model="uploadChapterId"
+          aria-label="上传目标章节"
+          class="h-9 rounded-full border border-line bg-surface px-3 text-[11px] text-subink outline-none transition-colors hover:border-line-strong"
+        >
+          <option value="">上传章节：不挂章节</option>
+          <option v-for="chapter in chapters" :key="chapter.id" :value="chapter.id">
+            挂到：{{ chapter.title }}
+          </option>
+        </select>
+        <button
+          class="pill-btn h-9 bg-ink pl-3.5 text-canvas hover:opacity-90 disabled:opacity-50"
+          :disabled="uploading"
+          @click="pickFile"
+        >
+          <Upload :size="15" />
+          {{ uploading ? '正在入库…' : '上传文档' }}
+        </button>
+      </div>
+      <span
+        v-else
+        class="rounded-full border border-line bg-surface px-3 py-1.5 text-[11px] text-muted"
       >
-        <Upload :size="15" />
-        {{ uploading ? '正在入库…' : '上传文档' }}
-      </button>
-      <input ref="fileInput" type="file" class="hidden" accept=".md,.txt,.pdf,.docx,.pptx" @change="onFile" />
+        只读 · 课程资料由教师维护
+      </span>
+      <input v-if="isTeacher" ref="fileInput" type="file" class="hidden" accept=".md,.txt,.pdf,.docx,.pptx" @change="onFile" />
     </div>
 
     <section class="surface mt-5 grid grid-cols-2 divide-line md:grid-cols-4 md:divide-x">
@@ -308,7 +420,7 @@ onMounted(() => {
             <span class="text-[12px] font-medium">实时索引</span>
           </div>
         </div>
-        <button class="icon-btn" aria-label="刷新知识库" @click="loadDocs">
+        <button class="icon-btn" aria-label="刷新知识库" @click="loadDocs()">
           <RefreshCw :size="14" />
         </button>
       </div>
@@ -321,6 +433,7 @@ onMounted(() => {
     <div class="mt-4 grid grid-cols-[minmax(0,1fr)] gap-4 xl:grid-cols-[minmax(0,1fr)_320px]">
       <div class="flex flex-col gap-4">
         <div
+          v-if="isTeacher"
           class="flex h-[118px] cursor-pointer flex-col items-center justify-center gap-1.5 rounded-[18px] border border-dashed border-line-strong bg-surface/55 text-center transition-all duration-200 hover:border-brand/35 hover:bg-brand-soft/25"
           @click="pickFile"
         >
@@ -366,7 +479,16 @@ onMounted(() => {
                   <component :is="typeIcon[doc.type] ?? FileText" :size="14" />
                 </span>
                 <div class="min-w-0">
-                  <p class="truncate text-[12px] text-subink">{{ doc.title }}</p>
+                  <div class="flex items-center gap-1.5">
+                    <p class="truncate text-[12px] text-subink">{{ doc.title }}</p>
+                    <span
+                      v-if="doc.graphStatus === 'extracting'"
+                      class="inline-flex shrink-0 items-center gap-1 rounded-full bg-brand-soft px-1.5 py-0.5 text-[9px] text-brand"
+                    >
+                      <Loader2 :size="9" class="animate-spin" />
+                      抽图中
+                    </span>
+                  </div>
                   <p class="mt-0.5 text-[9.5px] text-muted md:hidden">
                     {{ doc.type.toUpperCase() }} · {{ doc.chapter }} · {{ doc.chunkCount }} 分块 ·
                     被引用 {{ doc.citations }} 次
@@ -416,7 +538,30 @@ onMounted(() => {
         <div class="border-b border-line px-4 py-3">
           <p class="truncate text-[11.5px] font-medium text-ink">{{ selected.title }}</p>
           <p class="mt-0.5 text-[9.5px] text-muted">
-            {{ selected.chunkCount }} 个分块 · {{ selected.size }} · {{ selected.chapter }}
+            {{ selected.chunkCount }} 个分块 · {{ selected.size }} · {{ selected.chapter }} ·
+            <template v-if="selected.graphStatus === 'extracting'">图谱后台抽取中…</template>
+            <template v-else>图谱 {{ selected.graphNodes }} 个节点</template>
+          </p>
+          <div v-if="isTeacher && selected.id" class="mt-2 flex items-center gap-2">
+            <span class="shrink-0 text-[9.5px] text-muted">所属章节</span>
+            <select
+              :value="selected.chapterId"
+              :disabled="savingChapter"
+              aria-label="修改文档所属章节"
+              class="h-7 min-w-0 flex-1 rounded-lg border border-line bg-surface px-2 text-[10.5px] text-subink outline-none focus:border-brand/50"
+              @change="updateChapter"
+            >
+              <option value="">未挂章节</option>
+              <option v-for="chapter in chapters" :key="chapter.id" :value="chapter.id">
+                {{ chapter.title }}
+              </option>
+            </select>
+          </div>
+          <p
+            v-if="selected.graphStatus === 'failed' && selected.graphError"
+            class="mt-1.5 text-[9.5px] leading-relaxed text-warn"
+          >
+            {{ selected.graphError }}
           </p>
           <div class="mt-2 flex items-center gap-1.5 text-[9.5px] text-muted">
             <Quote :size="11" />
@@ -424,6 +569,20 @@ onMounted(() => {
               被 {{ selected.citations }} 个提问引用 · 命中
               {{ citationInfo?.chunk_total ?? 0 }} 个分块
             </span>
+            <span
+              v-if="selected.graphStatus === 'extracting'"
+              class="ml-auto inline-flex shrink-0 items-center gap-1 text-brand"
+            >
+              <Loader2 :size="10" class="animate-spin" />
+              抽取中
+            </span>
+            <RouterLink
+              v-else-if="selected.graphNodes"
+              :to="{ path: '/graph', query: { scope: `doc:${selected.id}` } }"
+              class="ml-auto shrink-0 text-brand hover:underline"
+            >
+              查看图谱
+            </RouterLink>
           </div>
         </div>
 
@@ -438,7 +597,7 @@ onMounted(() => {
         <div class="min-h-0 flex-1 overflow-y-auto p-3">
           <div class="mb-2 flex items-center gap-1.5 px-1 text-[9.5px] text-muted">
             <BookMarked :size="11" />
-            已映射到知识点
+            已映射到原文
           </div>
           <div v-if="!chunkList.length" class="px-1 py-8 text-center text-[10.5px] text-muted">
             {{ loading ? '正在加载切片…' : '这份文档还没有可预览的分块。' }}
@@ -507,7 +666,16 @@ onMounted(() => {
             重新读取该文档切片
           </button>
           <button
-            v-if="selected.id && !selected.id.startsWith('doc_seed')"
+            v-if="isTeacher && selected.id && !selected.id.startsWith('doc_seed')"
+            class="pill-btn mt-2 h-8 w-full justify-center border border-line bg-tint-soft text-[10.5px] text-subink hover:border-line-strong disabled:opacity-50"
+            :disabled="extractingGraph"
+            @click="reextractGraph"
+          >
+            <Waypoints :size="12" />
+            {{ extractingGraph ? '正在抽取图谱…' : '重新抽取图谱' }}
+          </button>
+          <button
+            v-if="isTeacher && selected.id && !selected.id.startsWith('doc_seed')"
             class="pill-btn mt-2 h-8 w-full justify-center border border-line bg-tint-soft text-[10.5px] text-[#E36A6A] hover:border-[#E36A6A]/40 disabled:opacity-50"
             :disabled="deleting"
             @click="removeSelected"
