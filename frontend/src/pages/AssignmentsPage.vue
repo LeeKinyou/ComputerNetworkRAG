@@ -35,10 +35,8 @@ interface ConceptOption {
 }
 
 const route = useRoute()
-const { user, authEnabled } = useAuth()
+const { user, isTeacher: teacher } = useAuth()
 const { currentKey } = useStudent()
-
-const teacher = computed(() => user.value?.role === 'teacher' || !authEnabled.value)
 
 /** 手机/平板调相机拍照，桌面端走本地文件选择——capture 在桌面浏览器会被忽略，文案也要跟着换。 */
 const isMobile =
@@ -209,6 +207,7 @@ function statusLabel(row: AssignmentRow) {
     if (row.status === 'draft') return '草稿'
     return '已发布'
   }
+  if (row.my_status === 'pending' || row.my_source === 'pending') return '待教师批改'
   if (row.my_status === 'graded') return `${row.my_score ?? 0}/${row.total_score}`
   if (row.my_status === 'grading' || row.my_status === 'submitted') return '批改中'
   if (row.my_status === 'failed') return '待复核'
@@ -223,6 +222,7 @@ function statusCls(row: AssignmentRow) {
     if (row.status === 'published') return 'bg-success/10 text-success'
     return 'bg-tint text-muted'
   }
+  if (row.my_status === 'pending' || row.my_source === 'pending') return 'bg-warn/10 text-warn'
   if (row.my_status === 'graded') return 'bg-success/10 text-success'
   if (row.my_status !== 'todo' || isPastDue(row.due_at)) return 'bg-warn/10 text-warn'
   return 'bg-tint text-muted'
@@ -561,9 +561,22 @@ async function submitImport(targetStatus: 'draft' | 'published' = 'published') {
     if (form.value.title.trim()) data.append('title', form.value.title.trim())
     if (singleForm.value.due) data.append('due_at', new Date(singleForm.value.due).toISOString())
     if (singleForm.value.chapter_id) data.append('chapter_id', singleForm.value.chapter_id)
-    const created = await api.upload<{ id: string; warnings?: string[] }>('/assignments/import', data)
+    const created = await api.upload<{
+      id: string
+      warnings?: ({ line?: number; message: string } | string)[]
+    }>('/assignments/import', data)
     dialogOpen.value = false
-    const warnText = created.warnings?.length ? created.warnings.join('；') : ''
+    const warnText = created.warnings?.length
+      ? created.warnings
+          .map((item) =>
+            typeof item === 'string'
+              ? item
+              : item.line
+                ? `第 ${item.line} 行：${item.message}`
+                : item.message,
+          )
+          .join('；')
+      : ''
     notice.value =
       targetStatus === 'draft'
         ? warnText
@@ -876,7 +889,7 @@ onMounted(boot)
               v-if="!teacher"
               class="rounded-full px-2 py-1 text-[10.5px]"
               :class="
-                isAllPending
+                isAllPending || pendingItemsCount > 0
                   ? 'bg-warn/10 text-warn'
                   : submission?.status === 'graded'
                     ? 'bg-success/10 text-success'
@@ -884,6 +897,9 @@ onMounted(boot)
               "
             >
               <template v-if="isAllPending">待教师批改</template>
+              <template v-else-if="submission?.status === 'graded' && pendingItemsCount > 0">
+                {{ submission.score }}/{{ submission.graded_max_score ?? submission.max_score }} · {{ pendingItemsCount }} 题待批
+              </template>
               <template v-else-if="submission?.status === 'graded'">
                 {{ submission.score }}/{{ submission.max_score }}
               </template>
@@ -1080,7 +1096,6 @@ onMounted(boot)
               ref="fileInput"
               type="file"
               accept="image/*"
-              :capture="isMobile ? 'environment' : undefined"
               class="hidden"
               @change="onFilePicked"
             />
@@ -1101,7 +1116,8 @@ onMounted(boot)
                   <img :src="url" class="h-16 w-16 rounded-lg border border-line object-cover" alt="作答照片" />
                   <button
                     type="button"
-                    class="absolute -right-1.5 -top-1.5 flex h-4 w-4 items-center justify-center rounded-full bg-ink text-[10px] text-white"
+                    aria-label="删除照片"
+                    class="absolute -right-1.5 -top-1.5 flex h-5 w-5 items-center justify-center rounded-full bg-ink text-[11px] text-canvas shadow-sm"
                     @click="removeImage(item.id, index)"
                   >
                     ×

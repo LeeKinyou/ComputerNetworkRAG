@@ -102,6 +102,7 @@ export interface AttemptResult {
   explanation: string
   source: string
   stats: { total: number; correct: number; rate: number }
+  dry_run?: boolean
 }
 
 export interface PendingInput {
@@ -561,8 +562,9 @@ export interface AssignmentRow {
   total_score: number
   source_filename: string
   /* 学生视角 */
-  my_status?: 'todo' | 'submitted' | 'grading' | 'graded' | 'failed'
+  my_status?: 'todo' | 'submitted' | 'grading' | 'graded' | 'pending' | 'failed'
   my_score?: number | null
+  my_source?: string | null
   submission_id?: string | null
   /* 教师视角 */
   submitted_count?: number

@@ -164,3 +164,40 @@ async def test_grade_item_text_plus_photo_without_vision_uses_llm_and_flags_revi
     assert result["score"] == 4
     assert result["needs_review"] is True
     assert "附图" in result["feedback"]
+
+
+def test_normalize_preserves_partial_score_and_matches_by_text():
+    payload = {
+        "score": 5,
+        "points": [
+            {"point": "避免历史重复连接被误接受", "hit": True, "score": 3},
+            {"point": "确认客户端接收能力与服务端发送通道", "hit": False, "score": 2},
+        ],
+        "feedback": "第一点答出一半",
+        "confidence": 0.8,
+    }
+    result = grader.normalize(payload, SHORT_ITEM)
+    assert result["score"] == 5
+    assert result["points"][0]["score"] == 2
+    assert result["points"][0]["partial"] is True
+    assert result["points"][0]["hit"] is False
+    assert result["points"][2]["score"] == 3
+    assert result["points"][2]["hit"] is True
+
+
+async def test_grade_item_vision_only_and_failure_falls_back_to_pending(monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "llm_api_key", "")
+    monkeypatch.setattr(settings, "llm_vision_model", "gpt-4o-mini")
+    monkeypatch.setattr(settings, "llm_vision_api_key", "vision-key")
+    photo = tmp_path / "handwriting.png"
+    photo.write_bytes(b"fake")
+
+    async def boom_vision(*_args, **_kwargs) -> str:
+        raise RuntimeError("vision timeout")
+
+    monkeypatch.setattr(grader, "_call_vision", boom_vision)
+    result = await grader.grade_item(SHORT_ITEM, "", [photo])
+    assert result["source"] == "pending"
+    assert result["verdict"] == "pending"
+    assert result["needs_review"] is True
+    assert "待教师复核" in result["feedback"]

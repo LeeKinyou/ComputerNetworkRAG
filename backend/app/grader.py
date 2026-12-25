@@ -178,22 +178,71 @@ def parse_payload(raw: str) -> dict[str, Any]:
     return payload
 
 
+def _norm_point_key(text: str) -> str:
+    return re.sub(r"[\s，。、；：！？,.;:!?（）()《》\"'“”]+", "", (text or "").lower())
+
+
+def _match_raw_point(ref_text: str, index: int, raw_points: list, used: set[int]) -> dict:
+    """优先按要点文本匹配，防止模型漏条或调序导致张冠李戴；匹配不到再按原下标兜底。"""
+    ref_key = _norm_point_key(ref_text)
+    if ref_key:
+        best_idx: int | None = None
+        best_overlap = 0
+        for idx, candidate in enumerate(raw_points):
+            if idx in used or not isinstance(candidate, dict):
+                continue
+            cand_key = _norm_point_key(str(candidate.get("point") or ""))
+            if not cand_key:
+                continue
+            if cand_key == ref_key or cand_key in ref_key or ref_key in cand_key:
+                used.add(idx)
+                return candidate
+            overlap = len(set(ref_key) & set(cand_key))
+            if overlap > best_overlap:
+                best_overlap = overlap
+                best_idx = idx
+        if best_idx is not None and best_overlap >= max(3, min(len(ref_key), 6) // 2):
+            used.add(best_idx)
+            return raw_points[best_idx]
+    if index < len(raw_points) and index not in used and isinstance(raw_points[index], dict):
+        used.add(index)
+        return raw_points[index]
+    return {}
+
+
 def normalize(payload: dict, item: dict, source: str = "llm") -> dict:
-    """把模型结果对齐到本地评分要点：分数以要点上限为准，verdict 由分数推导。"""
+    """把模型结果对齐到本地评分要点：保留模型部分得分并钳位到要点上限，verdict 由总分推导。"""
     rubric = _rubric_points(item)
     max_score = max(1, int(item.get("score") or sum(p["score"] for p in rubric)))
     raw_points = payload.get("points") if isinstance(payload.get("points"), list) else []
 
     points: list[dict] = []
+    used_indices: set[int] = set()
     for index, ref in enumerate(rubric):
-        raw = raw_points[index] if index < len(raw_points) and isinstance(raw_points[index], dict) else {}
-        hit = bool(raw.get("hit"))
-        score = ref["score"] if hit else 0
+        raw = _match_raw_point(ref["text"], index, raw_points, used_indices)
+        raw_hit = raw.get("hit")
+        raw_score = raw.get("score")
+        parsed_score: int | None = None
+        if isinstance(raw_score, (int, float)) and not isinstance(raw_score, bool):
+            parsed_score = max(0, min(ref["score"], int(round(raw_score))))
+        elif isinstance(raw_score, str) and raw_score.strip():
+            try:
+                parsed_score = max(0, min(ref["score"], int(round(float(raw_score.strip())))))
+            except ValueError:
+                parsed_score = None
+
+        if parsed_score is not None:
+            score = parsed_score
+        else:
+            score = ref["score"] if bool(raw_hit) else 0
+        hit = score >= ref["score"]
+        partial = 0 < score < ref["score"]
         points.append(
             {
                 "point": ref["text"],
                 "hit": hit,
-                "score": min(ref["score"], score),
+                "partial": partial,
+                "score": score,
                 "reason": str(raw.get("reason") or "")[:60],
             }
         )
@@ -276,14 +325,19 @@ def pending_result(item: dict) -> dict:
 
 
 async def grade_item(item: dict, answer: str, image_paths: list[Path] | None = None) -> dict:
-    """批一题：模型优先，两次解析失败或异常一律退回规则。"""
+    """批一题：模型优先；纯照片无视觉或视觉调用失败时转待复核，绝不误判 0 分未作答。"""
     answer = (answer or "").strip()
     images = image_paths or []
     use_vision = bool(images and settings.vision_ready)
     if images and not settings.vision_ready and not answer:
         return pending_result(item)
-    if not settings.llm_ready:
-        return rule_grade(item, answer)
+    if not use_vision and not settings.llm_ready:
+        res = rule_grade(item, answer)
+        if images:
+            res["needs_review"] = True
+            if "照片" not in res["feedback"] and "附图" not in res["feedback"]:
+                res["feedback"] = f"{res['feedback']}（附图待教师复核）"[:MAX_FEEDBACK]
+        return res
 
     prompt = build_prompt(item, answer, has_image=use_vision)
     last_error = ""
@@ -296,13 +350,24 @@ async def grade_item(item: dict, answer: str, image_paths: list[Path] | None = N
             graded = normalize(parse_payload(raw), item, source="vision" if use_vision else "llm")
             if images and not use_vision:
                 graded["needs_review"] = True
-                if "照片" not in graded["feedback"]:
+                if "照片" not in graded["feedback"] and "附图" not in graded["feedback"]:
                     graded["feedback"] = f"{graded['feedback']}（附图待教师复核）"[:MAX_FEEDBACK]
             return graded
         except Exception as exc:  # noqa: BLE001
             last_error = f"{type(exc).__name__}: {exc}"[:120]
 
+    if images and not answer:
+        pending = pending_result(item)
+        pending["feedback"] = "已收到作答照片，自动识别暂时失败，待教师复核"
+        pending["fallback"] = True
+        pending["error"] = last_error
+        return pending
+
     result = rule_grade(item, answer)
     result["fallback"] = True
     result["error"] = last_error
+    if images:
+        result["needs_review"] = True
+        if "照片" not in result["feedback"] and "图片" not in result["feedback"]:
+            result["feedback"] = f"{result['feedback']}（图片识别失败，待教师复核）"[:MAX_FEEDBACK]
     return result
