@@ -172,11 +172,17 @@ def analytics_scope(request: Request, user_key: str | None = None) -> str | None
 
 
 def ensure_owner(account: Account | None, user_key: str | None) -> str:
-    """校验 body 里的 user_key（创建会话 / 发起运行 / 提交作答）。"""
+    """校验写操作的归属身份（创建会话 / 发起运行 / 记笔记 / 提交作答 / 改计划偏好）。
+
+    教师可以按学生视角只读查看数据（见 scoped_user_key），但不能借壳写入学生个人记录，
+    避免教师课堂演示或备课试测污染真实学生学情。
+    """
     if account is None:
         return user_key or DEFAULT_USER_KEY
     if account.role == "teacher":
-        return user_key or account.user_key
+        if user_key and user_key != account.user_key:
+            raise fail(403, "FORBIDDEN", "教师查看学生视角为只读模式，不能代写学生个人记录")
+        return account.user_key
     if user_key and user_key != account.user_key:
         raise fail(403, "FORBIDDEN", "只能以自己的身份提交")
     return account.user_key

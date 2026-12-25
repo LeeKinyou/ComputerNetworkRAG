@@ -84,9 +84,15 @@ async def test_upload_and_submit_photo_without_vision(no_vision):
         assert item["image_urls"] == [path]
         assert "待教师复核" in item["feedback"]
 
-        # 待人工批改的照片提交不应被误判为 0 分低分补练
+        # 待人工批改的照片提交不应被误判为 0 分低分补练，且教师统计应算作未批而非 0 分已批
         plan = (await client.get("/api/v2/learning/next")).json()
         assert all("得分率 0%" not in task.get("reason", "") for task in plan["tasks"])
+
+        listing = (await client.get("/api/v2/assignments")).json()
+        row = next(entry for entry in listing["items"] if entry["id"] == assignment_id)
+        assert row["graded_count"] == 0
+        assert row["ungraded_count"] == 1
+        assert row["avg_score"] is None
 
 
 async def test_submit_photo_with_text_keeps_text_grading(no_vision):

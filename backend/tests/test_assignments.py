@@ -163,6 +163,14 @@ async def test_teacher_patch_recalculates_total(no_llm):
         assert comment_patch.status_code == 200
         assert comment_patch.json()["overall_comment"] == "整体思路清晰，注意补齐序号同步步骤。"
 
+        # 教师再微调单题分数时，不得覆盖刚才手写的自定义总评
+        repatch = await client.patch(
+            f"/api/v2/submissions/{submission['submission_id']}/items/{item_ids[0]}",
+            json={"score": 9},
+        )
+        assert repatch.status_code == 200
+        assert repatch.json()["overall_comment"] == "整体思路清晰，注意补齐序号同步步骤。"
+
         over = await client.patch(
             f"/api/v2/submissions/{submission['submission_id']}/items/{item_ids[0]}",
             json={"score": 99},

@@ -59,7 +59,7 @@ async def test_health_and_meta_report_real_counts(fresh_retriever):
         assert len(body["demo_questions"]) == 4
 
 
-async def test_recommended_puts_untried_first_then_weak(fresh_retriever):
+async def test_recommended_puts_weak_first_then_untried(fresh_retriever):
     async with api_harness() as (client, factory):
         await seed_course(factory)
         await add_attempt(factory, attempt_id="a1", question_id="q_arp", chapter_id="ch2", correct=False)
@@ -72,11 +72,11 @@ async def test_recommended_puts_untried_first_then_weak(fresh_retriever):
         items = response.json()["items"]
         assert len(items) == 3
 
-        # 未练过的概念优先（q_dns / q_mac），薄弱概念其次（q_arp），已掌握垫底
-        assert {item["id"] for item in items[:2]} == {"q_dns", "q_mac"}
-        assert items[2]["id"] == "q_arp"
-        assert "正确率 0%" in items[2]["reason"]
-        assert "优先巩固" in items[2]["reason"]
+        # 薄弱概念最优先（q_arp），未练概念其次（q_dns / q_mac），已掌握垫底
+        assert items[0]["id"] == "q_arp"
+        assert "正确率 0%" in items[0]["reason"]
+        assert "优先巩固" in items[0]["reason"]
+        assert {item["id"] for item in items[1:3]} == {"q_dns", "q_mac"}
 
 
 async def test_analytics_overview_aggregates_runs_steps_and_citations(fresh_retriever):
@@ -322,3 +322,35 @@ async def test_questions_do_not_leak_answers_and_respect_question_ids(fresh_retr
         )
         ids = [item["id"] for item in scoped.json()["items"]]
         assert ids == ["q_dns", "q_arp"], "错题重做按传入顺序组卷"
+
+
+async def test_document_chunks_supports_around_chunk_id_for_long_documents(fresh_retriever):
+    async with api_harness() as (client, factory):
+        await ensure_course(factory)
+        async with factory() as session:
+            session.add(
+                Document(
+                    id="d_long",
+                    course_id=COURSE_ID,
+                    chapter_id="ch2",
+                    title="长教材",
+                    filename="long.pdf",
+                    mime="application/pdf",
+                    size=100,
+                    status="ready",
+                    chunk_count=70,
+                )
+            )
+            session.add_all(
+                [
+                    Chunk(id=f"ck_{i:02d}", document_id="d_long", ordinal=i, section_path=[], text=f"第 {i} 段")
+                    for i in range(70)
+                ]
+            )
+            await session.commit()
+
+        res = (
+            await client.get("/api/v2/documents/d_long/chunks", params={"limit": 20, "around_chunk_id": "ck_60"})
+        ).json()
+        assert res["total"] == 70
+        assert any(item["chunk_id"] == "ck_60" for item in res["items"])

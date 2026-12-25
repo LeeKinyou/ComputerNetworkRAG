@@ -41,6 +41,23 @@ async def test_plan_preferences_skip_focus_and_budget():
         assert plan["tasks"][0]["concept_id"] == "c_tcp"
         assert len(plan["tasks"]) == 1
 
+        # 暂缓先修概念 c_mac 后，即使后继 c_arp 仍未掌握，c_mac 也不应原地复活
+        await client.put(
+            "/api/v2/learning/preferences",
+            json={
+                "daily_minutes": 90,
+                "focus_chapter_id": None,
+                "skipped_concepts": ["c_mac"],
+                "user_key": "demo_user",
+            },
+        )
+        plan90 = (await client.get("/api/v2/learning/next", params={"user_key": "demo_user"})).json()
+        all_ids = [t["concept_id"] for t in plan90["tasks"]] + [
+            t["concept_id"] for t in plan90["stages"][1]["tasks"]
+        ]
+        assert "c_mac" not in all_ids
+        assert len(plan90["tasks"]) >= 3
+
 
 async def test_question_reveal_returns_explanation_without_creating_attempt():
     async with api_harness() as (client, factory):
@@ -187,6 +204,32 @@ async def test_graded_assignment_feeds_profile_and_stats(monkeypatch):
             "avg_rate": 90,
         }
 
-        # build_profile 已并入作业高分证据：c_tcp 在 /learning/next 里被识别为已掌握
+        # build_profile 已并入作业高分证据：c_tcp 在 /learning/next 和 /analytics/concepts 保持一致
         plan = (await client.get("/api/v2/learning/next", params={"user_key": "demo_user"})).json()
         assert plan["summary"]["mastered"] == 1
+        concepts = (await client.get("/api/v2/analytics/concepts", params={"user_key": "demo_user"})).json()
+        tcp_row = next(item for item in concepts["items"] if item["concept_id"] == "c_tcp")
+        assert tcp_row["state"] == "mastered"
+        assert tcp_row["attempts"] == 1
+
+        # 无截止日期的已发布未交作业也会出现在学习计划中
+        async with factory() as session:
+            session.add(
+                Assignment(
+                    id="asg_nodue",
+                    course_id=COURSE_ID,
+                    chapter_id="ch2",
+                    title="不限截止作业",
+                    total_score=10,
+                    due_at=None,
+                    status="published",
+                )
+            )
+            await session.commit()
+        plan2 = (await client.get("/api/v2/learning/next", params={"user_key": "demo_user"})).json()
+        assert any(task.get("assignment_id") == "asg_nodue" for task in plan2["tasks"])
+
+        # learning/trend?days=30 时 last_week 始终是严格 7 天而非 23 天
+        trend30 = (await client.get("/api/v2/learning/trend", params={"user_key": "demo_user", "days": 30})).json()
+        assert len(trend30["items"]) == 30
+        assert trend30["last_week"]["days"] <= 7

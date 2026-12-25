@@ -22,6 +22,7 @@ class Settings(BaseSettings):
 
     app_env: str = "development"
     app_secret_key: str = "dev-secret"
+    app_timezone: str = "Asia/Shanghai"
 
     # 鉴权：AUTH_ACCOUNTS 格式为 username:role:password，多条用 ; 分隔
     auth_enabled: bool = True
@@ -60,6 +61,11 @@ class Settings(BaseSettings):
     embedding_model: str = ""
 
     max_upload_bytes: int = 20 * 1024 * 1024
+
+    @property
+    def is_beta(self) -> bool:
+        """仅当 APP_ENV=beta 时开放登录页快捷体验账号；prod 等其他环境一律关闭。"""
+        return self.app_env.strip().lower() == "beta"
 
     @property
     def llm_ready(self) -> bool:

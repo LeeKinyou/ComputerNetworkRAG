@@ -11,7 +11,15 @@ from __future__ import annotations
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models import AssignmentItem, Attempt, Concept, Question, Submission, SubmissionItem
+from app.models import (
+    AssignmentItem,
+    Attempt,
+    Concept,
+    Question,
+    Submission,
+    SubmissionItem,
+    SubnetDrillAttempt,
+)
 from app.seed import COURSE_ID
 
 WEAK_THRESHOLD = 60
@@ -178,5 +186,20 @@ async def build_profile(
         for row, concept_id in sub_rows
         if concept_id
     ]
+    # 子网计算训练记录并入 mask/cidr 概念掌握证据（仅对本课程存在的概念生效）
+    concept_id_set = {concept.id for concept in concepts}
+    subnet_targets = [cid for cid in ("cidr", "mask") if cid in concept_id_set]
+    if subnet_targets:
+        drills = (
+            await session.execute(
+                select(SubnetDrillAttempt).where(
+                    SubnetDrillAttempt.course_id == course_id,
+                    SubnetDrillAttempt.user_key == user_key,
+                )
+            )
+        ).scalars().all()
+        for drill in drills:
+            for cid in subnet_targets:
+                extra_evidence.append({"concept_id": cid, "is_correct": bool(drill.is_correct)})
     items = summarize_concepts(concept_rows, question_concepts, attempt_rows, extra_evidence)
     return build_profile_payload(items, user_key, course_id)

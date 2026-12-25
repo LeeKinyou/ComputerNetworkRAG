@@ -15,11 +15,12 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent import TERMINAL, emit, execute_run, start_run
 from app.auth import (
+    accounts as auth_accounts,
     analytics_scope,
     authenticate,
     clear_session_cookie,
@@ -72,7 +73,7 @@ from app.profile import build_profile
 from app.retrieval import retriever
 from app.seed import COURSE_ID
 from app.tools import get_concept, subnet
-from app.util import iso, new_id, utcnow
+from app.util import iso, local_date, local_today, new_id, utcnow
 
 router = APIRouter(prefix="/api/v2")
 
@@ -181,9 +182,28 @@ async def login(payload: LoginIn, response: Response, session: SessionDep) -> di
 async def auth_me(request: Request, session: SessionDep) -> dict:
     account = current_account(request)
     profile = await _user_profile(session, account.user_key) if account else None
+    demo_accounts: list[dict] = []
+    if settings.is_beta:
+        user_rows = {
+            row.user_key: row
+            for row in (await session.execute(select(User))).scalars().all()
+        }
+        for username, (role, password) in auth_accounts().items():
+            row = user_rows.get(username)
+            demo_accounts.append(
+                {
+                    "username": username,
+                    "password": password,
+                    "role": role,
+                    "label": row.display_name if row else ("教师" if role == "teacher" else username),
+                    "hint": "教师端" if role == "teacher" else "学生端",
+                }
+            )
     return {
         "authenticated": bool(account),
         "auth_enabled": settings.auth_enabled,
+        "beta_mode": settings.is_beta,
+        "demo_accounts": demo_accounts,
         "user": (account.as_dict() | profile) if account else None,
     }
 
@@ -470,9 +490,10 @@ async def concept_detail(concept_id: str, session: SessionDep) -> dict:
         return await _document_concept_detail(session, doc_concept)
     # 只在片段正文里真的出现概念名时才算出处，避免低分检索把无关章节塞给前端
     title = result.data["title"]
+    hits = await asyncio.to_thread(retriever.search, title, top_k=4)
     related = [
         row
-        for row in retriever.search(title, top_k=4)
+        for row in hits
         if title.lower() in f"{row.get('title', '')}{row.get('excerpt', '')}".lower()
     ][:2]
     question_count = await session.scalar(
@@ -667,45 +688,72 @@ async def delete_document(document_id: str, request: Request, session: SessionDe
 async def document_chunks(
     document_id: str,
     session: SessionDep,
-    limit: int = Query(default=20, ge=1, le=100),
+    limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    around_chunk_id: str | None = Query(default=None),
 ) -> dict:
     document = await session.get(Document, document_id)
     if document is None:
         raise _fail(404, "NOT_FOUND", "文档不存在")
+    total = int(
+        await session.scalar(select(func.count(Chunk.id)).where(Chunk.document_id == document_id)) or 0
+    )
+    resolved_offset = offset
+    if around_chunk_id:
+        target_ordinal = await session.scalar(
+            select(Chunk.ordinal).where(Chunk.id == around_chunk_id, Chunk.document_id == document_id)
+        )
+        if target_ordinal is not None:
+            resolved_offset = max(0, int(target_ordinal) - limit // 3)
+            if resolved_offset + limit > total:
+                resolved_offset = max(0, total - limit)
     chunks = (
         await session.execute(
-            select(Chunk).where(Chunk.document_id == document_id).order_by(Chunk.ordinal).limit(limit)
+            select(Chunk)
+            .where(Chunk.document_id == document_id)
+            .order_by(Chunk.ordinal)
+            .offset(resolved_offset)
+            .limit(limit)
         )
     ).scalars().all()
     return {
+        "total": total,
+        "offset": resolved_offset,
+        "limit": limit,
         "items": [
             {
                 "chunk_id": c.id,
+                "ordinal": c.ordinal,
                 "section_path": c.section_path,
                 "page": c.page,
                 "text": c.text,
             }
             for c in chunks
-        ]
+        ],
     }
 
 
 @router.get("/documents/{document_id}/citations")
 async def document_citations(
-    document_id: str, session: SessionDep, limit: int = Query(default=4, ge=1, le=20)
+    document_id: str,
+    request: Request,
+    session: SessionDep,
+    limit: int = Query(default=4, ge=1, le=20),
 ) -> dict:
-    """这份材料被哪些提问引用过：按分块统计命中次数，并列出最近被引用的提问。"""
+    """这份材料被哪些提问引用过：按分块统计命中次数，并列出最近被引用的提问（学生仅看本人提问）。"""
     document = await session.get(Document, document_id)
     if document is None:
         raise _fail(404, "NOT_FOUND", "文档不存在")
 
-    runs = (
-        await session.execute(
-            select(Run)
-            .where(Run.course_id == COURSE_ID, Run.status == "completed")
-            .order_by(Run.created_at.desc())
-        )
-    ).scalars().all()
+    stmt = (
+        select(Run)
+        .where(Run.course_id == document.course_id, Run.status == "completed")
+        .order_by(Run.created_at.desc())
+    )
+    account = current_account(request)
+    if account is not None and account.role != "teacher":
+        stmt = stmt.where(Run.user_key == account.user_key)
+    runs = (await session.execute(stmt)).scalars().all()
 
     chunk_hits: Counter[str] = Counter()
     run_total = 0
@@ -761,7 +809,7 @@ async def search(payload: SearchRequest, session: SessionDep) -> dict:
         raise _fail(404, "NOT_FOUND", "课程不存在")
     if not retriever.ready:
         await retriever.refresh(session)
-    results = retriever.search(payload.query, top_k=payload.top_k)
+    results = await asyncio.to_thread(retriever.search, payload.query, top_k=payload.top_k)
     return {"items": results, "total": len(results)}
 
 
@@ -825,6 +873,51 @@ async def list_sessions(
             }
         )
     return {"items": items}
+
+
+class SessionPatch(BaseModel):
+    title: str = Field(min_length=1, max_length=120)
+    user_key: str | None = Field(default=None, max_length=64)
+
+
+@router.patch("/chat-sessions/{session_id}")
+async def update_session(
+    session_id: str,
+    payload: SessionPatch,
+    request: Request,
+    session: SessionDep,
+) -> dict:
+    owner_key = ensure_owner(current_account(request), payload.user_key)
+    chat = await session.get(ChatSession, session_id)
+    _require_owner(chat, owner_key, "会话不存在")
+    title = payload.title.strip()[:120]
+    if not title:
+        raise _fail(422, "INVALID_TITLE", "会话标题不能为空")
+    chat.title = title
+    await session.commit()
+    return {"id": chat.id, "title": chat.title}
+
+
+@router.delete("/chat-sessions/{session_id}", status_code=204)
+async def delete_session(
+    session_id: str,
+    request: Request,
+    session: SessionDep,
+    user_key: str | None = None,
+) -> Response:
+    owner_key = ensure_owner(current_account(request), user_key)
+    chat = await session.get(ChatSession, session_id)
+    _require_owner(chat, owner_key, "会话不存在")
+    run_ids = list(
+        (await session.execute(select(Run.id).where(Run.session_id == session_id))).scalars().all()
+    )
+    if run_ids:
+        await session.execute(delete(RunStep).where(RunStep.run_id.in_(run_ids)))
+        await session.execute(delete(Run).where(Run.id.in_(run_ids)))
+    await session.execute(delete(Message).where(Message.session_id == session_id))
+    await session.delete(chat)
+    await session.commit()
+    return Response(status_code=204)
 
 
 @router.get("/chat-sessions/{session_id}/runs")
@@ -962,11 +1055,13 @@ async def create_note(payload: NoteCreate, request: Request, session: SessionDep
 @router.delete("/notes/{note_id}", status_code=204)
 async def delete_note(
     note_id: str,
+    request: Request,
     session: SessionDep,
-    user_key: str = Depends(scoped_user_key),
+    user_key: str | None = None,
 ) -> Response:
+    owner_key = ensure_owner(current_account(request), user_key)
     note = await session.get(StudyNote, note_id)
-    _require_owner(note, user_key, "笔记不存在")
+    _require_owner(note, owner_key, "笔记不存在")
     await session.delete(note)
     await session.commit()
     return Response(status_code=204)
@@ -1117,6 +1212,7 @@ async def run_events(
     async def stream():
         cursor = after_seq
         idle_ticks = 0
+        terminal_ticks = 0
         while True:
             rows = []
             terminal = False
@@ -1136,6 +1232,7 @@ async def run_events(
                 terminal = run.status in TERMINAL
             if rows:
                 idle_ticks = 0
+                terminal_ticks = 0
                 for step in rows:
                     cursor = step.seq
                     yield (
@@ -1144,11 +1241,12 @@ async def run_events(
                         f"data: {json.dumps(step.payload, ensure_ascii=False)}\n\n"
                     )
                 continue
+            idle_ticks += 1
             if terminal:
-                idle_ticks += 1
-                if idle_ticks > 4:
+                terminal_ticks += 1
+                if terminal_ticks > 4:
                     return
-            if idle_ticks % 100 == 0 and idle_ticks:
+            elif idle_ticks % 100 == 0:
                 yield ": heartbeat\n\n"
             await asyncio.sleep(0.15)
 
@@ -1163,17 +1261,25 @@ async def run_events(
 async def submit_input(
     run_id: str,
     payload: RunInput,
+    request: Request,
     session: SessionDep,
     user_key: str = Depends(scoped_user_key),
 ) -> dict:
+    _require_teacher_request(request, "仅教师可审批课程写操作")
     run = await session.get(Run, run_id)
     _require_owner(run, user_key, "运行不存在")
     pending = run.pending_input or {}
     if run.status != "waiting_user" or pending.get("input_id") != payload.input_id:
         raise _fail(409, "RUN_NOT_WAITING", "当前运行不在等待审批状态")
-    run.status = "running"
+    # 原子 CAS 更新，避免快速双击并发触发两次恢复；随后异步拉起 Agent 立即返回 202
+    updated = await session.execute(
+        update(Run).where(Run.id == run_id, Run.status == "waiting_user").values(status="running")
+    )
     await session.commit()
-    await execute_run(run_id, resume={"approved": payload.approved})
+    if not updated.rowcount:
+        raise _fail(409, "RUN_NOT_WAITING", "该审批已被处理")
+    asyncio.create_task(execute_run(run_id, resume={"approved": payload.approved}))
+    await asyncio.sleep(0)
     return {"run_id": run_id, "status": "running"}
 
 
@@ -1207,11 +1313,23 @@ async def analytics_overview(
     if account is not None and account.role != "teacher":
         stmt = stmt.where(Run.user_key == account.user_key)
     all_runs = (await session.execute(stmt)).scalars().all()
-    today = utcnow().date()
-    week = [run for run in all_runs if run.created_at and (today - run.created_at.date()).days < 7]
-    month = [run for run in all_runs if run.created_at and (today - run.created_at.date()).days < 30]
+    today = local_today(settings.app_timezone)
+    week = [
+        run
+        for run in all_runs
+        if run.created_at and (today - local_date(run.created_at, settings.app_timezone)).days < 7
+    ]
+    month = [
+        run
+        for run in all_runs
+        if run.created_at and (today - local_date(run.created_at, settings.app_timezone)).days < 30
+    ]
     runs = (
-        [run for run in all_runs if run.created_at and (today - run.created_at.date()).days < days]
+        [
+            run
+            for run in all_runs
+            if run.created_at and (today - local_date(run.created_at, settings.app_timezone)).days < days
+        ]
         if days is not None
         else all_runs
     )
@@ -1231,7 +1349,10 @@ async def analytics_overview(
         {
             "date": (today - timedelta(days=offset)).isoformat(),
             "count": sum(
-                1 for run in all_runs if run.created_at and run.created_at.date() == today - timedelta(days=offset)
+                1
+                for run in all_runs
+                if run.created_at
+                and local_date(run.created_at, settings.app_timezone) == today - timedelta(days=offset)
             ),
         }
         for offset in range(13, -1, -1)
@@ -1299,6 +1420,7 @@ class AttemptIn(BaseModel):
     question_id: str = Field(min_length=1, max_length=36)
     answer: str = Field(default="", max_length=8)
     user_key: str | None = Field(default=None, max_length=64)
+    dry_run: bool = False
 
 
 def _question_public(question: Question, chapter_title: str = "") -> dict:
@@ -1390,6 +1512,18 @@ SUBNET_DRILL_POOL = [
     ("172.18.100.55", 28, "medium"),
     ("192.168.42.195", 26, "easy"),
     ("10.20.30.118", 29, "hard"),
+    ("192.168.1.189", 27, "medium"),
+    ("172.24.8.133", 25, "easy"),
+    ("10.100.50.61", 28, "medium"),
+    ("192.168.99.242", 29, "hard"),
+    ("172.31.12.46", 27, "medium"),
+    ("10.5.64.205", 26, "easy"),
+    ("192.168.77.94", 28, "medium"),
+    ("172.16.200.173", 30, "hard"),
+    ("10.1.9.10", 23, "hard"),
+    ("192.168.20.155", 25, "easy"),
+    ("172.22.4.221", 27, "medium"),
+    ("10.88.16.38", 29, "hard"),
 ]
 
 ERROR_TYPE_LABELS = {
@@ -1407,6 +1541,7 @@ class SubnetDrillCheckIn(BaseModel):
     broadcast_address: str = Field(default="", max_length=32)
     usable_host_count: int | None = None
     user_key: str | None = Field(default=None, max_length=64)
+    dry_run: bool = False
 
 
 @router.get("/practice/subnet-drill")
@@ -1432,14 +1567,19 @@ async def list_subnet_drills(count: int = Query(5, ge=1, le=12)) -> dict:
 async def check_subnet_drill(
     payload: SubnetDrillCheckIn, request: Request, session: SessionDep
 ) -> dict:
-    """用确定性 subnet 工具逐项判分并归因错因，记录到子网训练表供教师学情统计。"""
-    user_key = ensure_owner(current_account(request), payload.user_key)
+    """用确定性 subnet 工具逐项判分并归因错因；dry_run=True 时仅演示不落库。"""
+    account = current_account(request)
+    user_key = (
+        (account.user_key if account else (payload.user_key or "demo_user"))
+        if payload.dry_run
+        else ensure_owner(account, payload.user_key)
+    )
     calc = subnet(payload.ip, payload.prefix, "traditional_lan")
     if calc.status != "ok":
         raise _fail(400, calc.error_code or "INVALID_SUBNET", "无效的 IPv4 地址或前缀")
     data = calc.data
-    given_net = payload.network_address.strip()
-    given_bcast = payload.broadcast_address.strip()
+    given_net = payload.network_address.strip().split("/")[0].strip()
+    given_bcast = payload.broadcast_address.strip().split("/")[0].strip()
     given_usable = payload.usable_host_count
 
     net_ok = given_net == data["network_address"]
@@ -1447,39 +1587,39 @@ async def check_subnet_drill(
     usable_ok = given_usable is not None and int(given_usable) == int(data["usable_host_count"])
     correct = net_ok and bcast_ok and usable_ok
 
-    error_type = ""
+    error_types: list[str] = []
     reasons: list[str] = []
     if not net_ok:
-        error_type = "block_alignment"
+        error_types.append("block_alignment")
         reasons.append(
             f"网络地址应按块大小 {data['block_size']} 对齐，{payload.ip}/{payload.prefix} 落在 {data['network_address']}–{data['broadcast_address']} 区间。"
         )
     if not bcast_ok:
-        if not error_type:
-            error_type = "broadcast_calc"
+        error_types.append("broadcast_calc")
         if given_bcast == data["last_host"]:
             reasons.append(f"你填的是最后一个可用主机地址 {data['last_host']}，广播地址应是区间末尾 {data['broadcast_address']}。")
         else:
             reasons.append(f"广播地址为网络地址加上块大小减一：{data['broadcast_address']}。")
     if not usable_ok:
-        if not error_type:
-            error_type = "usable_formula" if given_usable == data["block_size"] else "other"
+        error_types.append("usable_formula" if given_usable == data["block_size"] else "other")
         if given_usable == data["block_size"]:
             reasons.append(f"块大小为 {data['block_size']}，常规局域网需去掉网络与广播地址，可用主机为 {data['usable_host_count']}。")
         else:
             reasons.append(f"主机位为 {32 - payload.prefix} 位，可用主机数 = 2^{32 - payload.prefix} - 2 = {data['usable_host_count']}。")
+    error_type = error_types[0] if error_types else ""
 
-    session.add(
-        SubnetDrillAttempt(
-            course_id=COURSE_ID,
-            user_key=user_key,
-            ip=data["ip"],
-            prefix=data["prefix"],
-            is_correct=correct,
-            error_type=error_type,
+    if not payload.dry_run:
+        session.add(
+            SubnetDrillAttempt(
+                course_id=COURSE_ID,
+                user_key=user_key,
+                ip=data["ip"],
+                prefix=data["prefix"],
+                is_correct=correct,
+                error_type=error_type,
+            )
         )
-    )
-    await session.commit()
+        await session.commit()
 
     return {
         "correct": correct,
@@ -1494,6 +1634,7 @@ async def check_subnet_drill(
             "mask": data["mask"],
         },
         "error_type": error_type,
+        "error_types": error_types,
         "error_label": ERROR_TYPE_LABELS.get(error_type, ""),
         "explanation": (
             f"全部正确！块大小 {data['block_size']}，可用范围 {data['first_host']} – {data['last_host']}。"
@@ -1545,7 +1686,7 @@ async def recommended_questions(
     user_key: str = Depends(scoped_user_key),
     limit: int = Query(10, ge=1, le=30),
 ) -> dict:
-    """按掌握度组卷：未练过的知识点优先，其次正确率偏低的概念，并给出推荐理由。"""
+    """按掌握度组卷：薄弱知识点优先巩固，其次未练概念，已掌握与暂缓概念垫底。"""
     questions = (
         await session.execute(select(Question).where(Question.course_id == course_id))
     ).scalars().all()
@@ -1554,6 +1695,8 @@ async def recommended_questions(
             select(Attempt).where(Attempt.course_id == course_id, Attempt.user_key == user_key)
         )
     ).scalars().all()
+    pref = await session.get(UserPlanPreference, user_key)
+    skipped_set = set(pref.skipped_concepts or []) if pref else set()
     concepts = (await session.execute(select(Concept).where(Concept.course_id == course_id))).scalars().all()
     chapters = (await session.execute(select(Chapter).where(Chapter.course_id == course_id))).scalars().all()
     concept_titles = {concept.id: concept.title for concept in concepts}
@@ -1572,14 +1715,15 @@ async def recommended_questions(
         if attempt.is_correct:
             bucket["correct"] += 1
 
-    def rank(question: Question) -> tuple[int, int, float]:
+    def rank(question: Question) -> tuple[int, int, int, float]:
+        is_skipped = 1 if question.concept_id and question.concept_id in skipped_set else 0
         stat = concept_stats.get(question.concept_id) if question.concept_id else None
         if not stat:
-            priority = 0
+            priority = 1
         else:
             rate = stat["correct"] / stat["total"]
-            priority = 1 if rate < 0.6 else 2 if rate < 0.8 else 3
-        return (priority, 0 if question.id not in answered else 1, random.random())
+            priority = 0 if rate < 0.6 else 2 if rate < 0.8 else 3
+        return (is_skipped, priority, 0 if question.id not in answered else 1, random.random())
 
     items: list[dict] = []
     for question in sorted(questions, key=rank)[:limit]:
@@ -1621,32 +1765,64 @@ async def analytics_concepts(
         stmt = stmt.where(Attempt.created_at >= cutoff)
     attempts = (await session.execute(stmt)).scalars().all()
     by_id = {question.id: question for question in questions}
+    concept_id_set = {concept.id for concept in concepts}
+
+    # 统一口径：同步并入已批主观作业与子网计算训练记录，保证图谱/导学/报告/计划掌握度一致
+    sub_stmt = (
+        select(SubmissionItem, AssignmentItem.concept_id, Submission.user_key, Submission.graded_at)
+        .join(Submission, SubmissionItem.submission_id == Submission.id)
+        .join(AssignmentItem, SubmissionItem.item_id == AssignmentItem.id)
+        .where(
+            Submission.course_id == course_id,
+            Submission.status == "graded",
+            SubmissionItem.source != "pending",
+            AssignmentItem.concept_id.is_not(None),
+        )
+    )
+    if user_key:
+        sub_stmt = sub_stmt.where(Submission.user_key == user_key)
+    if days is not None:
+        sub_stmt = sub_stmt.where(Submission.graded_at >= utcnow() - timedelta(days=days))
+    sub_evidence = (await session.execute(sub_stmt)).all()
+
+    drill_evidence: list[SubnetDrillAttempt] = []
+    subnet_targets = [cid for cid in ("cidr", "mask") if cid in concept_id_set]
+    if subnet_targets:
+        drill_stmt = select(SubnetDrillAttempt).where(SubnetDrillAttempt.course_id == course_id)
+        if user_key:
+            drill_stmt = drill_stmt.where(SubnetDrillAttempt.user_key == user_key)
+        if days is not None:
+            drill_stmt = drill_stmt.where(SubnetDrillAttempt.created_at >= utcnow() - timedelta(days=days))
+        drill_evidence = list((await session.execute(drill_stmt)).scalars().all())
 
     buckets: dict[str, dict[str, object]] = {}
-    for attempt in attempts:
-        question = by_id.get(attempt.question_id)
-        concept_id = question.concept_id if question else None
-        if not concept_id:
-            continue
-        bucket = buckets.setdefault(concept_id, {"total": 0, "correct": 0, "students": set(), "weak": set()})
+    per_student: dict[tuple[str, str], list[int]] = {}
+
+    def record_evidence(owner: str, concept_id: str, ok: bool) -> None:
+        bucket = buckets.setdefault(concept_id, {"total": 0, "correct": 0, "students": set()})
         bucket["total"] = int(bucket["total"]) + 1  # type: ignore[arg-type]
-        if attempt.is_correct:
+        if ok:
             bucket["correct"] = int(bucket["correct"]) + 1  # type: ignore[arg-type]
         students = bucket["students"]
         if isinstance(students, set):
-            students.add(attempt.user_key)
+            students.add(owner)
+        pair = per_student.setdefault((owner, concept_id), [0, 0])
+        pair[0] += 1
+        if ok:
+            pair[1] += 1
 
-    # 同一学生同一概念的正确率，用来判断“薄弱学生”人数
-    per_student: dict[tuple[str, str], list[int]] = {}
     for attempt in attempts:
         question = by_id.get(attempt.question_id)
         if not question or not question.concept_id:
             continue
-        key = (attempt.user_key, question.concept_id)
-        pair = per_student.setdefault(key, [0, 0])
-        pair[0] += 1
-        if attempt.is_correct:
-            pair[1] += 1
+        record_evidence(attempt.user_key, question.concept_id, bool(attempt.is_correct))
+    for sub_item, concept_id, owner, _graded_at in sub_evidence:
+        if concept_id and concept_id in concept_id_set:
+            ok = bool(sub_item.max_score and (sub_item.score / sub_item.max_score) >= 0.6)
+            record_evidence(owner, concept_id, ok)
+    for drill in drill_evidence:
+        for cid in subnet_targets:
+            record_evidence(drill.user_key, cid, bool(drill.is_correct))
 
     items = []
     for concept in concepts:
@@ -1751,11 +1927,25 @@ async def _attempt_stats(session: AsyncSession, user_key: str, course_id: str) -
 
 @router.post("/practice/attempts", status_code=201)
 async def create_attempt(payload: AttemptIn, request: Request, session: SessionDep) -> dict:
-    user_key = ensure_owner(current_account(request), payload.user_key)
+    account = current_account(request)
     question = await session.get(Question, payload.question_id)
     if question is None or question.course_id != COURSE_ID:
         raise _fail(404, "QUESTION_NOT_FOUND", "题目不存在")
     summary = answer_summary(question.type, payload.answer, question.answer)
+    if payload.dry_run:
+        stats_key = payload.user_key or (account.user_key if account else "demo_user")
+        stats = await _attempt_stats(session, stats_key, COURSE_ID)
+        return {
+            "attempt_id": f"preview_{new_id()[:8]}",
+            "correct": summary["correct"],
+            "given": summary["answer"],
+            "expected": summary["expected"],
+            "explanation": question.explanation,
+            "source": question.source,
+            "stats": stats,
+            "dry_run": True,
+        }
+    user_key = ensure_owner(account, payload.user_key)
     attempt = Attempt(
         course_id=COURSE_ID,
         question_id=question.id,
@@ -1991,35 +2181,50 @@ async def learning_trend(
     course_id: str = COURSE_ID,
     days: int = Query(14, ge=7, le=60),
 ) -> dict:
-    """按天统计作答与正确率，并给出本周 / 上周对比；学习报告的趋势线用这份数据。"""
+    """按课程本地日期统计作答与正确率，并固定给出近 7 天 vs 前 7 天对比。"""
     attempts = (
         await session.execute(
             select(Attempt).where(Attempt.course_id == course_id, Attempt.user_key == user_key)
         )
     ).scalars().all()
-    today = utcnow().date()
+    drills = (
+        await session.execute(
+            select(SubnetDrillAttempt).where(
+                SubnetDrillAttempt.course_id == course_id, SubnetDrillAttempt.user_key == user_key
+            )
+        )
+    ).scalars().all()
+    today = local_today(settings.app_timezone)
     by_day: dict[str, dict[str, int]] = {}
     for attempt in attempts:
         if not attempt.created_at:
             continue
-        day = attempt.created_at.date().isoformat()
+        day = local_date(attempt.created_at, settings.app_timezone).isoformat()
         bucket = by_day.setdefault(day, {"attempts": 0, "correct": 0})
         bucket["attempts"] += 1
         if attempt.is_correct:
             bucket["correct"] += 1
+    for drill in drills:
+        if not drill.created_at:
+            continue
+        day = local_date(drill.created_at, settings.app_timezone).isoformat()
+        bucket = by_day.setdefault(day, {"attempts": 0, "correct": 0})
+        bucket["attempts"] += 1
+        if drill.is_correct:
+            bucket["correct"] += 1
 
-    items = []
-    for offset in range(days - 1, -1, -1):
+    def make_day(offset: int) -> dict:
         day = (today - timedelta(days=offset)).isoformat()
         bucket = by_day.get(day, {"attempts": 0, "correct": 0})
-        items.append(
-            {
-                "date": day,
-                "attempts": bucket["attempts"],
-                "correct": bucket["correct"],
-                "rate": round(bucket["correct"] * 100 / bucket["attempts"]) if bucket["attempts"] else 0,
-            }
-        )
+        return {
+            "date": day,
+            "attempts": bucket["attempts"],
+            "correct": bucket["correct"],
+            "rate": round(bucket["correct"] * 100 / bucket["attempts"]) if bucket["attempts"] else 0,
+        }
+
+    items = [make_day(offset) for offset in range(days - 1, -1, -1)]
+    last_14 = [make_day(offset) for offset in range(13, -1, -1)]
 
     def summarize(rows: list[dict]) -> dict:
         total = sum(row["attempts"] for row in rows)
@@ -2031,8 +2236,8 @@ async def learning_trend(
             "days": sum(1 for row in rows if row["attempts"]),
         }
 
-    this_week = summarize(items[-7:])
-    last_week = summarize(items[:-7])
+    this_week = summarize(last_14[-7:])
+    last_week = summarize(last_14[:7])
     return {
         "user_key": user_key,
         "days": days,
@@ -2100,14 +2305,16 @@ async def learning_next(
     session: SessionDep,
     course_id: str = COURSE_ID,
     user_key: str = Depends(scoped_user_key),
-    limit: int = Query(3, ge=1, le=6),
+    limit: int | None = Query(default=None, ge=1, le=12),
 ) -> dict:
     """按掌握度、先修关系与个人计划偏好给出「下一步做什么」。"""
     profile = await build_profile(session, user_key, course_id)
     pref = await session.get(UserPlanPreference, user_key)
     skipped_set = set(pref.skipped_concepts or []) if pref else set()
     focus_chapter = pref.focus_chapter_id if pref else None
-    budget_minutes = pref.daily_minutes if pref else 90
+    budget_minutes = pref.daily_minutes if pref else 45
+    week_cap = limit if limit is not None else max(3, min(10, budget_minutes // 10))
+    candidate_cap = limit if limit is not None else week_cap + 4
     chapters = {
         chapter.id: chapter
         for chapter in (await session.execute(select(Chapter).where(Chapter.course_id == course_id))).scalars().all()
@@ -2119,7 +2326,9 @@ async def learning_next(
             )
         )
     ).scalars().all()
-    prereq = {edge.target_id: edge.source_id for edge in edges}
+    prereq: dict[str, list[str]] = {}
+    for edge in edges:
+        prereq.setdefault(edge.target_id, []).append(edge.source_id)
     concepts = {item["concept_id"]: item for item in profile["concepts"]}
 
     def make_task(item: dict, reason: str, action: str | None = None) -> dict:
@@ -2188,22 +2397,21 @@ async def learning_next(
         if mine is None:
             overdue = bool(assignment.due_at and assignment.due_at < now)
             soon = bool(assignment.due_at and assignment.due_at - now <= timedelta(days=7))
-            if not (overdue or soon):
+            if assignment.due_at and not (overdue or soon):
                 continue
             if not assignment.due_at:
                 reason = "未提交"
             elif overdue:
                 reason = "已逾期 · 未提交"
             else:
-                # 按本地日期算"今天/明天"，避免 UTC 存储导致文案差一天
-                local_due = assignment.due_at.replace(tzinfo=UTC).astimezone()
-                days_left = (local_due.date() - datetime.now(UTC).astimezone().date()).days
+                due_day = local_date(assignment.due_at, settings.app_timezone)
+                days_left = (due_day - local_today(settings.app_timezone)).days
                 if days_left <= 0:
                     reason = "今天截止 · 未提交"
                 elif days_left == 1:
                     reason = "明天截止 · 未提交"
                 else:
-                    reason = f"{local_due.month} 月 {local_due.day} 日截止 · 未提交"
+                    reason = f"{due_day.month} 月 {due_day.day} 日截止 · 未提交"
             assignment_tasks.append(
                 {
                     "kind": "assignment",
@@ -2249,7 +2457,7 @@ async def learning_next(
                 weak_concepts.append(item.concept_id)
         for concept_id in list(dict.fromkeys(weak_concepts))[:2]:
             concept = concepts.get(concept_id)
-            if concept is None:
+            if concept is None or concept_id in skipped_set:
                 continue
             assignment_tasks.append(
                 {
@@ -2289,31 +2497,42 @@ async def learning_next(
     )
 
     tasks: list[dict] = []
-    picked: set[str] = set()
+    picked: set[str] = {
+        str(task["concept_id"]) for task in assignment_tasks if task.get("concept_id")
+    }
 
     def push(entry: dict, reason: str, action: str | None = None) -> bool:
-        """按 limit 收口：先修与后继共用一个额度，不允许溢出。"""
-        if len(tasks) >= limit:
+        """按 candidate_cap 收口：先修与后继共用额度，且不重复放入已选概念。"""
+        if len(tasks) >= candidate_cap:
             return False
         tasks.append(make_task(entry, reason, action))
         picked.add(entry["concept_id"])
         return True
 
     for item in candidates:
-        if len(tasks) >= limit:
+        if len(tasks) >= candidate_cap:
             break
         if item["concept_id"] in picked:
             continue
-        # 先修没掌握时，把它排到前面：否则直接补后继概念会很吃力
-        source_id = prereq.get(item["concept_id"])
-        source = concepts.get(source_id or "")
-        if source and source["state"] in ("weak", "no_data") and source["concept_id"] not in picked:
-            if not push(
-                source,
-                f"「{item['title']}」的先修",
-                action="review" if source["state"] == "weak" else "learn",
+        # 先修没掌握且未被用户暂缓时，把它排到前面（支持多先修概念）
+        blocked = False
+        for source_id in prereq.get(item["concept_id"], []):
+            source = concepts.get(source_id)
+            if (
+                source
+                and source["state"] in ("weak", "no_data")
+                and source["concept_id"] not in picked
+                and source["concept_id"] not in skipped_set
             ):
-                break
+                if not push(
+                    source,
+                    f"「{item['title']}」的先修",
+                    action="review" if source["state"] == "weak" else "learn",
+                ):
+                    blocked = True
+                    break
+        if blocked:
+            break
         if not push(item, reason_for(item)):
             break
 
@@ -2360,7 +2579,7 @@ async def learning_next(
     minutes = 0
     rest_index = len(ordered)
     for index, task in enumerate(ordered):
-        if len(week) >= 4:
+        if len(week) >= week_cap:
             rest_index = index
             break
         if week and minutes + task["minutes"] > budget_minutes:
@@ -2543,6 +2762,18 @@ def _summarize_source(sources: list[str]) -> str:
     if unique == {"rule"}:
         return "rule"
     return "mixed"
+
+
+def _is_auto_overall_comment(comment: str) -> bool:
+    """判断总评是否仍为系统自动模板，避免教师改小题分时把刚写的手工总评冲掉。"""
+    text = (comment or "").strip()
+    if not text:
+        return True
+    if text.startswith(("得分 ", "已评部分得分 ")):
+        return True
+    if text.startswith("共 ") and text.endswith("待教师人工批改"):
+        return True
+    return False
 
 
 def _overall_comment(
@@ -2855,21 +3086,23 @@ async def list_assignments(
         }
         if teacher:
             own = [sub for sub in submissions if sub.assignment_id == assignment.id]
-            graded = [sub for sub in own if sub.status == "graded"]
+            graded = [sub for sub in own if sub.status == "graded" and sub.source != "pending"]
             row.update(
                 {
                     "submitted_count": len(own),
                     "graded_count": len(graded),
-                    "ungraded_count": sum(1 for sub in own if sub.status != "graded"),
+                    "ungraded_count": len(own) - len(graded),
                     "avg_score": round(sum(sub.score for sub in graded) / len(graded)) if graded else None,
                 }
             )
         else:
             mine = next((sub for sub in submissions if sub.assignment_id == assignment.id and sub.user_key == user_key), None)
+            is_all_pending = bool(mine and mine.source == "pending")
             row.update(
                 {
-                    "my_status": mine.status if mine else "todo",
-                    "my_score": mine.score if mine and mine.status == "graded" else None,
+                    "my_status": ("pending" if is_all_pending else mine.status) if mine else "todo",
+                    "my_score": mine.score if (mine and mine.status == "graded" and not is_all_pending) else None,
+                    "my_source": mine.source if mine else None,
                     "submission_id": mine.id if mine else None,
                 }
             )
@@ -2978,7 +3211,7 @@ async def get_assignment(
         subs = (
             await session.execute(select(Submission).where(Submission.assignment_id == assignment.id))
         ).scalars().all()
-        graded = [sub for sub in subs if sub.status == "graded"]
+        graded = [sub for sub in subs if sub.status == "graded" and sub.source != "pending"]
         review = 0
         if subs:
             review = int(
@@ -3071,8 +3304,9 @@ async def submit_assignment(
     payload: SubmissionCreate,
     session: SessionDep,
     request: Request,
-    user_key: str = Depends(scoped_user_key),
+    user_key: str | None = None,
 ) -> dict:
+    owner_key = ensure_owner(current_account(request), user_key)
     assignment, items = await _load_assignment(session, assignment_id)
     if assignment.status == "closed":
         raise _fail(400, "ASSIGNMENT_CLOSED", "作业已关闭，不能再提交")
@@ -3103,7 +3337,7 @@ async def submit_assignment(
     existing = (
         await session.execute(
             select(Submission).where(
-                Submission.assignment_id == assignment.id, Submission.user_key == user_key
+                Submission.assignment_id == assignment.id, Submission.user_key == owner_key
             )
         )
     ).scalars().first()
@@ -3111,7 +3345,7 @@ async def submit_assignment(
         id=new_id(),
         assignment_id=assignment.id,
         course_id=assignment.course_id,
-        user_key=user_key,
+        user_key=owner_key,
     )
     submission.status = "grading"
     submission.submitted_at = utcnow()
@@ -3250,14 +3484,15 @@ async def patch_submission_item(
     submission.source = _summarize_source([entry.source for entry in rows])
     pending_count = sum(1 for entry in rows if entry.source == "pending")
     graded_max = sum(entry.max_score for entry in rows if entry.source != "pending")
-    submission.overall_comment = _overall_comment(
-        submission.score,
-        submission.max_score,
-        sum(1 for entry in rows if entry.needs_review),
-        len(rows),
-        pending_count=pending_count,
-        graded_max_score=graded_max,
-    )
+    if _is_auto_overall_comment(submission.overall_comment):
+        submission.overall_comment = _overall_comment(
+            submission.score,
+            submission.max_score,
+            sum(1 for entry in rows if entry.needs_review),
+            len(rows),
+            pending_count=pending_count,
+            graded_max_score=graded_max,
+        )
     submission.graded_at = utcnow()
     await session.commit()
     return await _submission_payload(session, submission)

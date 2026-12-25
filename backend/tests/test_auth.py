@@ -161,3 +161,134 @@ async def test_logout_invalidates_session(auth_on):
 
         assert (await client.post("/api/v2/auth/logout")).status_code == 200
         assert (await client.get("/api/v2/learning/next")).status_code == 401
+
+
+async def test_beta_mode_controls_demo_accounts_visibility(auth_on, monkeypatch):
+    async with api_harness() as (client, factory):
+        await seed_course(factory)
+
+        monkeypatch.setattr(settings, "app_env", "prod")
+        prod_me = (await client.get("/api/v2/auth/me")).json()
+        assert prod_me["beta_mode"] is False
+        assert prod_me["demo_accounts"] == []
+
+        monkeypatch.setattr(settings, "app_env", "beta")
+        beta_me = (await client.get("/api/v2/auth/me")).json()
+        assert beta_me["beta_mode"] is True
+        usernames = {item["username"] for item in beta_me["demo_accounts"]}
+        assert {"teacher", "demo_user", "stu_lin"} <= usernames
+
+
+async def test_teacher_cannot_write_into_student_records_but_can_dry_run(auth_on):
+    async with api_harness() as (client, factory):
+        await seed_course(factory)
+        await login(client, "teacher", "teach-pass")
+
+        # 教师不可借壳替学生写入会话、笔记、作答或计划偏好
+        assert (
+            await client.post(
+                "/api/v2/chat-sessions",
+                json={"course_id": "course_cn", "title": "替学生建", "user_key": "stu_lin"},
+            )
+        ).status_code == 403
+        assert (
+            await client.post(
+                "/api/v2/practice/attempts",
+                json={"question_id": "q_arp", "answer": "B", "user_key": "stu_lin"},
+            )
+        ).status_code == 403
+        assert (
+            await client.put(
+                "/api/v2/learning/preferences",
+                json={"daily_minutes": 60, "user_key": "stu_lin"},
+            )
+        ).status_code == 403
+
+        # 教师使用 dry_run 演示做题不落库、不污染学生统计
+        preview = await client.post(
+            "/api/v2/practice/attempts",
+            json={"question_id": "q_arp", "answer": "B", "dry_run": True},
+        )
+        assert preview.status_code == 201
+        assert preview.json()["dry_run"] is True
+        assert preview.json()["correct"] is True
+        stats = (await client.get("/api/v2/practice/stats", params={"user_key": "stu_lin"})).json()
+        assert stats["total"] == 0
+
+
+async def test_document_citations_isolate_student_questions(auth_on):
+    from app.models import ChatSession, Document, Run
+    from app.seed import COURSE_ID
+
+    async with api_harness() as (client, factory):
+        await seed_course(factory)
+        async with factory() as session:
+            session.add(
+                Document(
+                    id="doc_priv",
+                    course_id=COURSE_ID,
+                    title="测试讲义",
+                    filename="priv.md",
+                    mime="text/markdown",
+                    size=10,
+                    status="ready",
+                    chunk_count=1,
+                )
+            )
+            session.add_all(
+                [
+                    ChatSession(id="s_demo", course_id=COURSE_ID, title="demo", user_key="demo_user"),
+                    ChatSession(id="s_lin", course_id=COURSE_ID, title="lin", user_key="stu_lin"),
+                ]
+            )
+            session.add_all(
+                [
+                    Run(
+                        id="r_demo",
+                        session_id="s_demo",
+                        course_id=COURSE_ID,
+                        user_key="demo_user",
+                        question="demo 的私密提问",
+                        mode="agent",
+                        status="completed",
+                        citations=[{"document_id": "doc_priv", "chunk_id": "ck1", "score": 0.9}],
+                    ),
+                    Run(
+                        id="r_lin",
+                        session_id="s_lin",
+                        course_id=COURSE_ID,
+                        user_key="stu_lin",
+                        question="林晓的提问",
+                        mode="agent",
+                        status="completed",
+                        citations=[{"document_id": "doc_priv", "chunk_id": "ck1", "score": 0.8}],
+                    ),
+                    Run(
+                        id="r_wait",
+                        session_id="s_lin",
+                        course_id=COURSE_ID,
+                        user_key="stu_lin",
+                        question="重建索引",
+                        mode="agent",
+                        status="waiting_user",
+                        pending_input={"input_id": "apv_1", "kind": "approval"},
+                    ),
+                ]
+            )
+            await session.commit()
+
+        await login(client, "stu_lin", "lin-pass")
+        student_view = (await client.get("/api/v2/documents/doc_priv/citations")).json()
+        assert [item["question"] for item in student_view["items"]] == ["林晓的提问"]
+
+        # 学生不得审批课程写操作
+        approve_attempt = await client.post(
+            "/api/v2/runs/r_wait/inputs",
+            json={"input_id": "apv_1", "approved": True},
+        )
+        assert approve_attempt.status_code == 403
+
+        await client.post("/api/v2/auth/logout")
+        await login(client, "teacher", "teach-pass")
+        teacher_view = (await client.get("/api/v2/documents/doc_priv/citations")).json()
+        assert {item["question"] for item in teacher_view["items"]} == {"demo 的私密提问", "林晓的提问"}

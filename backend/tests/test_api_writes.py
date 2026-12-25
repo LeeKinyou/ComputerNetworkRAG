@@ -441,3 +441,25 @@ async def test_notes_crud_is_idempotent_by_run_and_user_scoped(stub_agent):
         deleted = await client.delete(f"/api/v2/notes/{note_id}", params={"user_key": "demo_user"})
         assert deleted.status_code == 204
         assert (await client.get("/api/v2/notes", params={"user_key": "demo_user"})).json()["items"] == []
+
+
+async def test_chat_session_rename_delete_and_422_error_format(stub_agent):
+    async with api_harness() as (client, factory):
+        created = await client.post("/api/v2/chat-sessions", json={"course_id": COURSE_ID, "title": "旧标题"})
+        assert created.status_code == 201
+        sid = created.json()["id"]
+
+        renamed = await client.patch(f"/api/v2/chat-sessions/{sid}", json={"title": "三次握手讨论"})
+        assert renamed.status_code == 200
+        assert renamed.json()["title"] == "三次握手讨论"
+
+        # 422 校验错误统一返回可读中文 error.message
+        bad = await client.patch(f"/api/v2/chat-sessions/{sid}", json={"title": ""})
+        assert bad.status_code == 422
+        assert bad.json()["error"]["code"] == "VALIDATION_ERROR"
+        assert "参数校验未通过" in bad.json()["error"]["message"]
+
+        removed = await client.delete(f"/api/v2/chat-sessions/{sid}")
+        assert removed.status_code == 204
+        sessions = (await client.get("/api/v2/chat-sessions")).json()["items"]
+        assert all(item["id"] != sid for item in sessions)
