@@ -43,10 +43,10 @@ async function load() {
   const [pRes, wRes, cRes, sRes, t14Res, t30Res] = await Promise.allSettled([
     api.get<LearningPlan>(`/learning/next?limit=3${uqAmp}`),
     api.get<WrongBook>(`/practice/wrongbook${uqMark}`),
-    api.get<{ items: AnalyticsConcept[] }>(`/analytics/concepts${uqMark}`),
+    api.get<{ items: AnalyticsConcept[] }>(`/analytics/concepts?days=${rangeDays.value}${uqAmp}`),
     api.get<PracticeStatsDto>(`/practice/stats${uqMark}`),
     api.get<LearningTrend>(`/learning/trend?days=14${uqAmp}`),
-    api.get<LearningTrend>(`/learning/trend?days=30${uqAmp}`),
+    api.get<LearningTrend>(`/learning/trend?days=28${uqAmp}`),
   ])
 
   plan.value = pRes.status === 'fulfilled' ? pRes.value : null
@@ -62,15 +62,15 @@ async function load() {
 }
 
 onMounted(load)
-watch(currentKey, load)
+watch([currentKey, range], load)
 
-const rangeDays = computed(() => (range.value === 'week' ? 7 : 30))
+const rangeDays = computed(() => (range.value === 'week' ? 7 : 28))
 
 const totalAttempts = computed(() => totalStats.value?.total ?? 0)
 
 const scopedItems = computed(() => {
   const items = trend30.value?.items ?? []
-  return range.value === 'week' ? items.slice(-7) : items
+  return range.value === 'week' ? items.slice(-7) : items.slice(-28)
 })
 
 const scopedCount = computed(() => scopedItems.value.reduce((sum, day) => sum + day.attempts, 0))
@@ -78,7 +78,7 @@ const scopedCorrect = computed(() => scopedItems.value.reduce((sum, day) => sum 
 const scopedRate = computed(() =>
   scopedCount.value ? Math.round((scopedCorrect.value / scopedCount.value) * 100) : 0,
 )
-const scopedLabel = computed(() => (range.value === 'week' ? '本周练习' : '本月练习'))
+const scopedLabel = computed(() => (range.value === 'week' ? '近 7 天练习' : '近 4 周练习'))
 
 const counts = computed(() => {
   const c = { mastered: 0, weak: 0, new: 0 }
@@ -133,10 +133,6 @@ const weakPoints = computed(() =>
       hint: `${item.attempts} 次作答 · 正确率 ${item.rate}%`,
       rate: item.rate,
     })),
-)
-
-const activeDays = computed(() =>
-  (trend30.value?.items ?? []).filter((day) => day.attempts > 0).length,
 )
 
 const summaryText = computed(() => {
@@ -336,15 +332,29 @@ function retry(conceptId: string | null) {
                 <div v-for="c in chapterRows" :key="c.chapter_id">
                   <div class="flex items-center justify-between text-[10px]">
                     <span class="text-subink">{{ c.title }}</span>
-                    <span class="font-mono" :class="c.rate < 55 ? 'text-warn' : 'text-muted'">
-                      {{ c.concepts ? `${c.covered}/${c.concepts} · ${c.rate}%` : '暂无知识点' }}
+                    <span class="font-mono" :class="c.covered && c.rate < 55 ? 'text-warn' : 'text-muted'">
+                      {{
+                        c.concepts
+                          ? c.covered
+                            ? `覆盖 ${c.covered}/${c.concepts} · 正确率 ${c.rate}%`
+                            : `覆盖 0/${c.concepts} · 未练`
+                          : '暂无知识点'
+                      }}
                     </span>
                   </div>
                   <div class="mt-1 h-1 overflow-hidden rounded-full bg-tint">
                     <div
                       class="h-full rounded-full"
-                      :class="c.rate >= 80 ? 'bg-success/70' : c.rate >= 55 ? 'bg-brand/80' : 'bg-warn/75'"
-                      :style="{ width: (c.concepts ? c.rate : 0) + '%' }"
+                      :class="
+                        !c.covered
+                          ? 'bg-tint'
+                          : c.rate >= 80
+                            ? 'bg-success/70'
+                            : c.rate >= 55
+                              ? 'bg-brand/80'
+                              : 'bg-warn/75'
+                      "
+                      :style="{ width: (c.covered ? c.rate : 0) + '%' }"
                     />
                   </div>
                 </div>
@@ -564,28 +574,6 @@ function retry(conceptId: string | null) {
                   {{ totalStats.assignment_summary.total_score }}/{{ totalStats.assignment_summary.total_max }}
                 </p>
               </div>
-            </div>
-          </div>
-        </section>
-
-        <section class="surface p-4">
-          <h2 class="text-[11.5px] font-medium">我的记录</h2>
-          <div class="mt-3 flex flex-col gap-2.5">
-            <div class="flex items-center justify-between gap-2 border-b border-line pb-2.5">
-              <span class="text-[10.5px] text-subink">累计作答</span>
-              <span class="shrink-0 text-[9px] text-muted">{{ totalAttempts }} 次</span>
-            </div>
-            <div class="flex items-center justify-between gap-2 border-b border-line pb-2.5">
-              <span class="text-[10.5px] text-subink">练过的概念</span>
-              <span class="shrink-0 text-[9px] text-muted">{{ plan?.summary.covered ?? 0 }} 个</span>
-            </div>
-            <div class="flex items-center justify-between gap-2 border-b border-line pb-2.5">
-              <span class="text-[10.5px] text-subink">近 30 天活跃</span>
-              <span class="shrink-0 text-[9px] text-muted">{{ activeDays }} 天</span>
-            </div>
-            <div class="flex items-center justify-between gap-2">
-              <span class="text-[10.5px] text-subink">待复习错题</span>
-              <span class="shrink-0 text-[9px] text-muted">{{ wrongbook?.unresolved ?? 0 }} 题</span>
             </div>
           </div>
         </section>

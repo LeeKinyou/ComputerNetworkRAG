@@ -26,7 +26,16 @@ async function load() {
   }
 }
 
-function retry(conceptId: string | null) {
+function retryQuestion(questionId: string) {
+  router.push({ path: '/practice', query: { questions: questionId } })
+}
+
+function retryGroup(questionIds: string[]) {
+  if (!questionIds.length) return
+  router.push({ path: '/practice', query: { questions: questionIds.join(',') } })
+}
+
+function retryConcept(conceptId: string | null) {
   router.push({ path: '/practice', query: conceptId ? { concept: conceptId } : {} })
 }
 
@@ -42,9 +51,9 @@ function ask(stem: string) {
 }
 
 const summary = computed(() => [
-  { label: '待复习', value: data.value?.unresolved ?? 0, hint: '最近一次仍答错', tone: 'text-warn' },
-  { label: '已纠正', value: data.value?.solved ?? 0, hint: '错过但已答对', tone: 'text-success' },
-  { label: '涉及知识点', value: data.value?.concepts_affected ?? 0, hint: '按概念聚合', tone: 'text-subink' },
+  { label: '待复习', value: data.value?.unresolved ?? 0, unit: '题', hint: '最近一次仍答错', tone: 'text-warn' },
+  { label: '已纠正', value: data.value?.solved ?? 0, unit: '题', hint: '错过但已答对', tone: 'text-success' },
+  { label: '涉及知识点', value: data.value?.concepts_affected ?? 0, unit: '个', hint: '按概念聚合', tone: 'text-subink' },
 ])
 
 onMounted(load)
@@ -90,7 +99,7 @@ watch(currentKey, load)
         <p class="text-[9.5px] text-muted sm:text-[10.5px]">{{ item.label }}</p>
         <p class="mt-1 flex items-baseline gap-1">
           <span class="text-[19px] font-semibold leading-none tracking-tight sm:text-[26px]" :class="item.tone">{{ item.value }}</span>
-          <span class="text-[9px] text-muted sm:text-[10.5px]">题</span>
+          <span class="text-[9px] text-muted sm:text-[10.5px]">{{ item.unit }}</span>
         </p>
         <p class="mt-1 line-clamp-2 text-[9px] leading-snug text-muted sm:mt-1.5 sm:text-[10px]">{{ item.hint }}</p>
       </section>
@@ -133,9 +142,25 @@ watch(currentKey, load)
               <p class="mt-0.5 text-[10.5px] text-muted">{{ group.chapter_title }}</p>
             </div>
           </div>
-          <span class="shrink-0 rounded-full bg-warn/10 px-2 py-0.5 text-[10px] font-medium text-warn">
-            待复习 {{ group.wrong }}
-          </span>
+          <div class="flex shrink-0 flex-wrap items-center justify-end gap-1.5">
+            <button
+              class="pill-btn h-7 border border-line bg-tint-soft px-2.5 text-[10.5px] text-subink hover:border-line-strong hover:text-ink"
+              @click="retryGroup(group.items.map((item) => item.question_id))"
+            >
+              <RotateCcw :size="11" />
+              重做本组（{{ group.items.length }}）
+            </button>
+            <button
+              v-if="group.concept_id"
+              class="pill-btn h-7 border border-line bg-surface px-2.5 text-[10.5px] text-muted hover:border-brand/40 hover:text-brand"
+              @click="retryConcept(group.concept_id)"
+            >
+              练同类题
+            </button>
+            <span class="rounded-full bg-warn/10 px-2 py-0.5 text-[10px] font-medium text-warn">
+              待复习 {{ group.wrong }}
+            </span>
+          </div>
         </div>
 
         <ul class="mt-3 divide-y divide-line">
@@ -149,10 +174,10 @@ watch(currentKey, load)
             <div class="flex w-full shrink-0 items-center justify-end gap-1.5 sm:w-auto">
               <button
                 class="pill-btn h-7 border border-line bg-surface px-2.5 text-[10.5px] text-subink hover:border-line-strong hover:text-ink"
-                @click="retry(item.concept_id)"
+                @click="retryQuestion(item.question_id)"
               >
                 <RotateCcw :size="11" />
-                重练
+                重练本题
               </button>
               <button
                 class="pill-btn h-7 border border-line bg-surface px-2.5 text-[10.5px] text-subink hover:border-brand/40 hover:text-brand"
@@ -168,7 +193,7 @@ watch(currentKey, load)
 
       <p class="flex items-center gap-1.5 px-1 pt-1 text-[10px] text-muted">
         <Sparkles :size="11" />
-        重练会在练习中心按该知识点重新组卷，答对后再回这里刷新即可看到它移出。
+        点击「重练本题」可精准重做该错题，答对一次即自动移出错题本。
       </p>
     </div>
   </div>

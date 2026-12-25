@@ -32,7 +32,7 @@ const router = createRouter({
       path: '/screen',
       name: 'screen',
       component: () => import('@/pages/ScreenPage.vue'),
-      meta: { fullscreen: true },
+      meta: { fullscreen: true, teacherOnly: true },
     },
     { path: '/:pathMatch(.*)*', redirect: '/' },
   ],
@@ -48,10 +48,13 @@ router.beforeEach(async (to) => {
   const { user, authEnabled, ready, refresh } = useAuth()
   if (!ready.value) await refresh()
 
-  if (!authEnabled.value) return true
+  if (!authEnabled.value) {
+    return to.path === '/login' ? { path: '/' } : true
+  }
 
   if (to.meta.public) {
-    return user.value ? { path: '/' } : true
+    if (!user.value) return true
+    return { path: user.value.role === 'teacher' ? '/insights' : '/' }
   }
   if (!user.value) {
     return { path: '/login', query: { redirect: to.fullPath } }

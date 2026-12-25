@@ -3,10 +3,10 @@ import { computed, onMounted, ref, watch } from 'vue'
 import {
   Activity,
   ArrowUpRight,
-  Check,
   CheckCircle2,
   FileText,
   Keyboard,
+  LogOut,
   Moon,
   RefreshCw,
   Settings2,
@@ -16,16 +16,32 @@ import {
   UserRound,
   XCircle,
 } from 'lucide-vue-next'
-import { api } from '@/api/client'
+import { useRouter } from 'vue-router'
+import { api, ApiError } from '@/api/client'
 import type { LearningPlan, PracticeAttemptRow, StudyNoteDto, WrongBook } from '@/api/client'
 import { useAuth } from '@/composables/useAuth'
 import { useTheme } from '@/composables/useTheme'
 import { useStudent } from '@/composables/useStudent'
 
+const router = useRouter()
 const { current, currentKey } = useStudent()
-const { authEnabled } = useAuth()
+const { user, authEnabled, isTeacherAccount, logout } = useAuth()
 const { isDark, toggle } = useTheme()
 const themeLabel = computed(() => (isDark.value ? '深色' : '浅色'))
+
+/** 登录为教师时展示教师本人账号与个人笔记/会话，不冒充学生档案。 */
+const profileKey = computed(() =>
+  isTeacherAccount.value ? user.value?.user_key || 'teacher' : currentKey.value,
+)
+const profileName = computed(() =>
+  isTeacherAccount.value ? user.value?.display_name || '教师' : current.value.name || '同学',
+)
+const profileInitial = computed(() =>
+  isTeacherAccount.value ? '师' : current.value.initial || profileName.value.slice(0, 1),
+)
+const profileNote = computed(() =>
+  isTeacherAccount.value ? user.value?.note || '任课教师账号' : current.value.note,
+)
 
 const plan = ref<LearningPlan | null>(null)
 const attempts = ref<PracticeAttemptRow[]>([])
@@ -34,17 +50,35 @@ const wrongbook = ref<WrongBook | null>(null)
 const notes = ref<StudyNoteDto[]>([])
 const expandedNoteId = ref('')
 const deletingNoteId = ref('')
+const noteError = ref('')
 const loadError = ref('')
 const sessions = ref<
   { id: string; title: string; last_run?: { question: string; status: string; created_at: string } | null }[]
 >([])
 
 async function load() {
-  const key = currentKey.value
+  const key = profileKey.value
   const uq = key ? `user_key=${key}` : ''
   const uqAmp = uq ? `&${uq}` : ''
   const uqMark = uq ? `?${uq}` : ''
   loadError.value = ''
+
+  if (isTeacherAccount.value) {
+    const [sRes, nRes] = await Promise.allSettled([
+      api.get<{ items: typeof sessions.value }>(`/chat-sessions${uqMark}`),
+      api.get<{ items: StudyNoteDto[] }>(`/notes${uqMark}`),
+    ])
+    plan.value = null
+    attempts.value = []
+    totalAttempts.value = 0
+    wrongbook.value = null
+    sessions.value = sRes.status === 'fulfilled' ? sRes.value.items ?? [] : []
+    notes.value = nRes.status === 'fulfilled' ? nRes.value.items ?? [] : []
+    if (sRes.status === 'rejected' && nRes.status === 'rejected') {
+      loadError.value = '个人数据加载失败，请确认服务正常后重试。'
+    }
+    return
+  }
 
   const [pRes, aRes, sStatRes, wRes, sRes, nRes] = await Promise.allSettled([
     api.get<LearningPlan>(`/learning/next?limit=3${uqAmp}`),
@@ -71,18 +105,26 @@ async function load() {
 async function removeNote(id: string) {
   if (deletingNoteId.value) return
   deletingNoteId.value = id
+  noteError.value = ''
   try {
-    const q = currentKey.value ? `?user_key=${currentKey.value}` : ''
+    const q = !authEnabled.value && profileKey.value ? `?user_key=${profileKey.value}` : ''
     await api.del(`/notes/${id}${q}`)
     notes.value = notes.value.filter((item) => item.id !== id)
     if (expandedNoteId.value === id) expandedNoteId.value = ''
+  } catch (exc) {
+    noteError.value = exc instanceof ApiError ? exc.message : '删除笔记失败，请稍后重试。'
   } finally {
     deletingNoteId.value = ''
   }
 }
 
+async function handleLogout() {
+  await logout()
+  await router.replace('/login')
+}
+
 onMounted(load)
-watch(currentKey, load)
+watch(profileKey, load)
 
 const filter = ref<'all' | 'correct' | 'wrong'>('all')
 const filters = [
@@ -146,7 +188,7 @@ function exportAttempts() {
   const blob = new Blob(['\ufeff' + csv], { type: 'text/csv;charset=utf-8' })
   const link = document.createElement('a')
   link.href = URL.createObjectURL(blob)
-  link.download = `${current.value.name}-练习记录.csv`
+  link.download = `${profileName.value}-练习记录.csv`
   link.click()
   URL.revokeObjectURL(link.href)
 }
@@ -178,11 +220,11 @@ function exportAttempts() {
           <div
             class="grid h-14 w-14 shrink-0 place-items-center rounded-full bg-gradient-to-br from-[#3d78ff] to-[#2251d6] text-[18px] font-semibold text-white shadow-[0_8px_18px_-8px_rgba(47,107,255,0.6)]"
           >
-            {{ current.initial }}
+            {{ profileInitial }}
           </div>
           <div class="min-w-0">
-            <p class="text-[16px] font-semibold tracking-tight">{{ current.name }}</p>
-            <p class="mt-0.5 text-[11px] text-muted">{{ current.note }}</p>
+            <p class="text-[16px] font-semibold tracking-tight">{{ profileName }}</p>
+            <p class="mt-0.5 text-[11px] text-muted">{{ profileNote }}</p>
           </div>
         </div>
 
@@ -191,30 +233,50 @@ function exportAttempts() {
             <span class="shrink-0 text-muted">课程</span>
             <span class="text-right text-subink">计算机网络</span>
           </div>
-          <div class="flex items-start justify-between gap-3 text-[11.5px]">
+          <div v-if="!isTeacherAccount" class="flex items-start justify-between gap-3 text-[11.5px]">
             <span class="shrink-0 text-muted">正确率</span>
             <span class="text-right text-subink">{{ plan?.summary.accuracy ?? 0 }}%</span>
           </div>
           <div class="flex items-start justify-between gap-3 text-[11.5px]">
-            <span class="shrink-0 text-muted">身份</span>
-            <span class="text-right font-mono text-subink">{{ currentKey }}</span>
+            <span class="shrink-0 text-muted">角色</span>
+            <span class="text-right text-subink">{{ isTeacherAccount ? '任课教师' : '学生' }}</span>
           </div>
         </div>
 
-        <div class="mt-4 grid grid-cols-2 gap-2">
+        <div v-if="!isTeacherAccount" class="mt-4 grid grid-cols-2 gap-2">
           <div v-for="a in stats" :key="a.label" class="rounded-xl bg-tint-soft px-3 py-2.5">
             <div class="text-[9.5px] text-muted">{{ a.label }}</div>
             <div class="mt-1 text-[18px] font-semibold leading-none">{{ a.value }}</div>
+          </div>
+        </div>
+        <div v-else class="mt-4 grid grid-cols-2 gap-2">
+          <div class="rounded-xl bg-tint-soft px-3 py-2.5">
+            <div class="text-[9.5px] text-muted">个人笔记</div>
+            <div class="mt-1 text-[18px] font-semibold leading-none">{{ notes.length }}</div>
+          </div>
+          <div class="rounded-xl bg-tint-soft px-3 py-2.5">
+            <div class="text-[9.5px] text-muted">备课会话</div>
+            <div class="mt-1 text-[18px] font-semibold leading-none">{{ recentSessions.length }}</div>
           </div>
         </div>
 
         <p class="mt-4 text-[10px] leading-relaxed text-muted">
           {{ identityNote }}
         </p>
+
+        <button
+          v-if="authEnabled && user"
+          type="button"
+          class="pill-btn mt-4 h-9 w-full justify-center border border-line bg-surface text-[12px] text-subink hover:border-line-strong hover:text-ink"
+          @click="handleLogout"
+        >
+          <LogOut :size="13" />
+          退出登录
+        </button>
       </section>
 
       <div class="flex flex-col gap-4">
-        <section class="surface overflow-hidden">
+        <section v-if="!isTeacherAccount" class="surface overflow-hidden">
           <header class="flex items-center justify-between border-b border-line px-4 py-3 sm:px-5 sm:py-3.5">
             <div class="flex items-center gap-2">
               <StickyNote :size="14" class="text-muted" />
@@ -223,6 +285,9 @@ function exportAttempts() {
             </div>
             <span class="text-[10px] text-muted">在智能问答中点「存为笔记」会归档到这里</span>
           </header>
+          <p v-if="noteError" class="border-b border-line bg-warn/8 px-4 py-2 text-[11px] text-warn sm:px-5">
+            {{ noteError }}
+          </p>
           <ul v-if="notes.length" class="divide-y divide-line">
             <li v-for="note in notes" :key="note.id" class="px-4 py-3 sm:px-5">
               <div class="flex items-start justify-between gap-3">
@@ -257,7 +322,7 @@ function exportAttempts() {
           </div>
         </section>
 
-        <section class="surface overflow-hidden">
+        <section v-if="!isTeacherAccount" class="surface overflow-hidden">
           <header class="flex flex-wrap items-center justify-between gap-2 border-b border-line px-4 py-3 sm:px-5 sm:py-3.5">
             <div class="flex items-center gap-2">
               <FileText :size="14" class="text-muted" />
@@ -312,7 +377,7 @@ function exportAttempts() {
         </section>
 
         <div class="grid gap-4 lg:grid-cols-2">
-          <section class="surface overflow-hidden">
+          <section v-if="!isTeacherAccount" class="surface overflow-hidden">
             <header class="flex items-center justify-between border-b border-line px-4 py-3">
               <div class="flex items-center gap-2">
                 <Activity :size="13" class="text-muted" />
@@ -348,8 +413,8 @@ function exportAttempts() {
             <div class="mt-3 flex flex-col divide-y divide-line">
               <div class="flex items-center justify-between py-2.5">
                 <div>
-                  <p class="text-[11px] text-subink">主题</p>
-                  <p class="mt-0.5 text-[9.5px] text-muted">当前{{ themeLabel }}模式</p>
+                  <p class="text-[11px] text-subink">界面主题</p>
+                  <p class="mt-0.5 text-[9.5px] text-muted">当前为{{ themeLabel }}模式，即时生效</p>
                 </div>
                 <button
                   class="pill-btn h-8 border border-line bg-surface px-2.5 text-[10px] text-subink hover:border-line-strong"
@@ -363,34 +428,15 @@ function exportAttempts() {
 
               <div class="flex items-center justify-between py-2.5">
                 <div>
-                  <p class="text-[11px] text-subink">检索条数</p>
-                  <p class="mt-0.5 text-[9.5px] text-muted">影响问答的召回窗口</p>
-                </div>
-                <span class="rounded-full bg-tint px-2 py-0.5 font-mono text-[10px] text-subink">Top-5</span>
-              </div>
-
-              <div class="flex items-center justify-between py-2.5">
-                <div>
                   <p class="flex items-center gap-1.5 text-[11px] text-subink">
                     <Keyboard :size="11" class="text-muted" />
-                    搜索快捷键
+                    快捷搜索知识点
                   </p>
-                  <p class="mt-0.5 text-[9.5px] text-muted">Windows 使用 Ctrl</p>
+                  <p class="mt-0.5 text-[9.5px] text-muted">任意页面按下快速定位知识图谱</p>
                 </div>
                 <kbd class="rounded-md border border-line bg-tint px-1.5 py-0.5 font-mono text-[9.5px] text-subink">
-                  Ctrl K
+                  Ctrl / ⌘ K
                 </kbd>
-              </div>
-
-              <div class="flex items-center justify-between py-2.5">
-                <div>
-                  <p class="text-[11px] text-subink">回答自动关联原文</p>
-                  <p class="mt-0.5 text-[9.5px] text-muted">在回答下方展示引用</p>
-                </div>
-                <span class="flex items-center gap-1 rounded-full bg-success/12 px-2 py-0.5 text-[9px] text-success">
-                  <Check :size="9" />
-                  已开启
-                </span>
               </div>
             </div>
           </section>
@@ -401,7 +447,11 @@ function exportAttempts() {
             <UserRound :size="11" />
             {{ authEnabled ? '已启用登录鉴权，仅展示本人记录' : '本地演示模式，未启用登录校验' }}
           </span>
-          <button class="flex items-center gap-1 text-brand hover:underline" @click="exportAttempts">
+          <button
+            v-if="!isTeacherAccount && attempts.length"
+            class="flex items-center gap-1 text-brand hover:underline"
+            @click="exportAttempts"
+          >
             导出最近练习记录
             <ArrowUpRight :size="10" />
           </button>

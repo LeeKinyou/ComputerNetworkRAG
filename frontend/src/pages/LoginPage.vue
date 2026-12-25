@@ -3,11 +3,11 @@ import { computed, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { LoaderCircle, Sparkles } from 'lucide-vue-next'
 import { ApiError } from '@/api/client'
-import { useAuth } from '@/composables/useAuth'
+import { useAuth, type DemoAccount } from '@/composables/useAuth'
 
 const router = useRouter()
 const route = useRoute()
-const { login, authEnabled } = useAuth()
+const { login, betaMode, demoAccounts } = useAuth()
 
 const username = ref('')
 const password = ref('')
@@ -15,20 +15,12 @@ const pending = ref(false)
 const error = ref('')
 const demoOpen = ref(false)
 
-/** 演示账号：只保留名字，说明性文案全部去掉。 */
-const demoAccounts = [
-  { label: '教师', username: 'teacher', password: 'teacher2026' },
-  { label: '李金洋', username: 'demo_user', password: 'demo2026' },
-  { label: '林晓', username: 'stu_lin', password: 'lin2026' },
-  { label: '赵一鸣', username: 'stu_zhao', password: 'zhao2026' },
-]
-
 const redirect = computed(() => {
   const value = route.query.redirect
-  return typeof value === 'string' && value.startsWith('/') ? value : '/'
+  return typeof value === 'string' && value.startsWith('/') && !value.startsWith('//') ? value : ''
 })
 
-function fill(account: (typeof demoAccounts)[number]) {
+function fill(account: DemoAccount) {
   username.value = account.username
   password.value = account.password
   demoOpen.value = false
@@ -37,14 +29,21 @@ function fill(account: (typeof demoAccounts)[number]) {
 
 async function submit() {
   if (pending.value) return
+  const cleanUser = username.value.trim()
+  if (!cleanUser) {
+    error.value = '请输入用户名'
+    return
+  }
   error.value = ''
   pending.value = true
   try {
-    await login(username.value.trim(), password.value)
-    await router.replace(redirect.value)
+    const account = await login(cleanUser, password.value)
+    const fallbackHome = account.role === 'teacher' ? '/insights' : '/'
+    const target = redirect.value && redirect.value !== '/login' ? redirect.value : fallbackHome
+    await router.replace(target)
   } catch (exc) {
     if (exc instanceof ApiError && exc.code === 'INVALID_CREDENTIALS') {
-      error.value = '用户名或口令不正确'
+      error.value = '用户名或密码不正确'
     } else {
       error.value = exc instanceof Error ? exc.message : '登录失败'
     }
@@ -73,7 +72,6 @@ async function submit() {
         <h1 class="text-[17px] font-semibold tracking-tight">登录</h1>
 
         <p v-if="error" class="mt-3 text-[11.5px] text-danger">{{ error }}</p>
-        <p v-if="!authEnabled" class="mt-3 text-[11.5px] text-muted">未启用登录校验，任意账号可进入</p>
 
         <label class="mt-5 block text-[11.5px] font-medium text-subink" for="login-username">用户名</label>
         <input
@@ -81,10 +79,11 @@ async function submit() {
           v-model="username"
           class="mt-1.5 h-10 w-full rounded-lg border border-line bg-surface px-3 text-[13px] outline-none transition focus:border-brand/60 focus:ring-2 focus:ring-brand/15"
           autocomplete="username"
+          autofocus
           required
         />
 
-        <label class="mt-4 block text-[11.5px] font-medium text-subink" for="login-password">口令</label>
+        <label class="mt-4 block text-[11.5px] font-medium text-subink" for="login-password">密码</label>
         <input
           id="login-password"
           v-model="password"
@@ -104,22 +103,27 @@ async function submit() {
         </button>
       </form>
 
-      <button
-        class="mt-4 w-full text-center text-[11px] text-muted transition hover:text-subink"
-        @click="demoOpen = !demoOpen"
-      >
-        演示账号
-      </button>
-      <div v-if="demoOpen" class="mt-2 flex flex-wrap justify-center gap-1.5">
+      <template v-if="betaMode && demoAccounts.length">
         <button
-          v-for="account in demoAccounts"
-          :key="account.username"
-          class="rounded-full border border-line px-2.5 py-1 text-[11px] text-subink transition hover:border-brand/40 hover:text-brand"
-          @click="fill(account)"
+          type="button"
+          class="mt-4 w-full text-center text-[11px] text-muted transition hover:text-subink"
+          @click="demoOpen = !demoOpen"
         >
-          {{ account.label }}
+          Beta 快捷体验账号
         </button>
-      </div>
+        <div v-if="demoOpen" class="mt-2 flex flex-wrap justify-center gap-1.5">
+          <button
+            v-for="account in demoAccounts"
+            :key="account.username"
+            type="button"
+            class="rounded-full border border-line px-2.5 py-1 text-[11px] text-subink transition hover:border-brand/40 hover:text-brand"
+            @click="fill(account)"
+          >
+            {{ account.label }}
+            <span class="ml-1 text-[10px] text-muted">· {{ account.hint }}</span>
+          </button>
+        </div>
+      </template>
     </div>
   </div>
 </template>

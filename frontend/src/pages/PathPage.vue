@@ -1,13 +1,16 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
-import { ListChecks, RefreshCw, RotateCcw, SlidersHorizontal, Sparkles, Target, TrendingUp } from 'lucide-vue-next'
+import { ListChecks, RefreshCw, RotateCcw, SlidersHorizontal, Sparkles, Target, TrendingUp, X } from 'lucide-vue-next'
 import { api } from '@/api/client'
-import type { LearningPlan, PlanPreferences } from '@/api/client'
+import type { AnalyticsConcept, LearningPlan, PlanPreferences } from '@/api/client'
 import PlanTaskItem from '@/components/PlanTaskItem.vue'
+import { useAuth } from '@/composables/useAuth'
 import { useStudent } from '@/composables/useStudent'
 
-const { currentKey } = useStudent()
+const { currentKey, current } = useStudent()
+const { isTeacherAccount } = useAuth()
 const plan = ref<LearningPlan | null>(null)
+const conceptTitles = ref<Record<string, string>>({})
 const loading = ref(false)
 const loadError = ref('')
 const savingPref = ref(false)
@@ -16,6 +19,18 @@ const dailyMinutes = ref(45)
 const focusChapterId = ref('')
 const skippedConcepts = ref<string[]>([])
 const MINUTE_PRESETS = [15, 30, 45, 60, 90]
+
+async function ensureConceptTitles() {
+  if (Object.keys(conceptTitles.value).length) return
+  try {
+    const res = await api.get<{ items: AnalyticsConcept[] }>('/analytics/concepts?course_id=course_cn')
+    const map: Record<string, string> = {}
+    for (const item of res.items ?? []) map[item.concept_id] = item.title
+    conceptTitles.value = map
+  } catch {
+    // 名称拉取失败时退回展示 concept_id
+  }
+}
 
 async function load() {
   loading.value = true
@@ -28,6 +43,7 @@ async function load() {
       dailyMinutes.value = data.preferences.daily_minutes ?? 45
       focusChapterId.value = data.preferences.focus_chapter_id ?? ''
       skippedConcepts.value = [...(data.preferences.skipped_concepts ?? [])]
+      if (skippedConcepts.value.length) void ensureConceptTitles()
     }
   } catch {
     plan.value = null
@@ -38,6 +54,7 @@ async function load() {
 }
 
 async function savePreferences(nextMinutes: number, nextFocus: string, nextSkipped: string[]) {
+  if (isTeacherAccount.value) return
   savingPref.value = true
   prefError.value = ''
   try {
@@ -78,6 +95,19 @@ function restoreSkipped() {
   void savePreferences(dailyMinutes.value, focusChapterId.value, [])
 }
 
+function restoreOneSkipped(conceptId: string) {
+  if (savingPref.value) return
+  void savePreferences(
+    dailyMinutes.value,
+    focusChapterId.value,
+    skippedConcepts.value.filter((id) => id !== conceptId),
+  )
+}
+
+function conceptName(conceptId: string) {
+  return conceptTitles.value[conceptId] || conceptId
+}
+
 const summary = computed(() => [
   {
     label: '待补概念',
@@ -102,10 +132,6 @@ const summary = computed(() => [
   },
 ])
 
-function chapterPct(covered: number, total: number) {
-  return total ? Math.round((covered / total) * 100) : 0
-}
-
 onMounted(load)
 watch(currentKey, load)
 </script>
@@ -124,6 +150,13 @@ watch(currentKey, load)
         <RefreshCw :size="13" :class="loading ? 'animate-spin' : ''" />
         重新规划
       </button>
+    </div>
+
+    <div
+      v-if="isTeacherAccount"
+      class="mt-4 rounded-2xl border border-warn/30 bg-warn/8 px-4 py-2.5 text-[11.5px] text-warn"
+    >
+      正在以教师身份只读预览学生「{{ current.name || currentKey }}」的学习计划，无法修改该生的计划偏好或暂缓任务。
     </div>
 
     <div
@@ -157,7 +190,7 @@ watch(currentKey, load)
       </section>
     </div>
 
-    <section class="mt-4 rounded-2xl border border-line bg-surface p-4 sm:p-5">
+    <section v-if="!isTeacherAccount" class="mt-4 rounded-2xl border border-line bg-surface p-4 sm:p-5">
       <div class="flex flex-wrap items-center justify-between gap-3">
         <div class="flex items-center gap-1.5 text-[12px] font-semibold text-ink">
           <SlidersHorizontal :size="13" class="text-brand" />
@@ -201,6 +234,21 @@ watch(currentKey, load)
           </button>
         </div>
       </div>
+      <div v-if="skippedConcepts.length" class="mt-3 flex flex-wrap items-center gap-1.5 border-t border-line pt-3">
+        <span class="text-[10px] text-muted">已暂缓：</span>
+        <button
+          v-for="cid in skippedConcepts"
+          :key="cid"
+          type="button"
+          class="inline-flex items-center gap-1 rounded-full border border-line bg-tint-soft px-2.5 py-0.5 text-[10.5px] text-subink transition-colors hover:border-brand/40 hover:text-brand disabled:opacity-50"
+          :disabled="savingPref"
+          title="点击恢复该概念"
+          @click="restoreOneSkipped(cid)"
+        >
+          <span>{{ conceptName(cid) }}</span>
+          <X :size="10" />
+        </button>
+      </div>
       <p v-if="prefError" class="mt-2 text-[11px] text-warn">{{ prefError }}</p>
     </section>
 
@@ -226,7 +274,7 @@ watch(currentKey, load)
 
       <ol v-else class="mt-3 space-y-2">
         <li v-for="(task, index) in plan.tasks" :key="task.concept_id ?? task.assignment_id ?? index">
-          <PlanTaskItem :task="task" :index="index" skippable @skip="skipConcept" />
+          <PlanTaskItem :task="task" :index="index" :skippable="!isTeacherAccount" @skip="skipConcept" />
         </li>
       </ol>
     </section>
@@ -238,7 +286,7 @@ watch(currentKey, load)
       </div>
       <ul class="mt-3 space-y-2">
         <li v-for="(task, index) in plan.stages?.[1]?.tasks ?? []" :key="task.concept_id ?? task.assignment_id ?? index">
-          <PlanTaskItem :task="task" skippable @skip="skipConcept" />
+          <PlanTaskItem :task="task" :skippable="!isTeacherAccount" @skip="skipConcept" />
         </li>
       </ul>
     </section>
@@ -246,21 +294,35 @@ watch(currentKey, load)
     <section class="mt-4 rounded-2xl border border-line bg-surface p-4 sm:p-5">
       <div class="flex items-center justify-between">
         <h2 class="text-[13px] font-semibold">章节进度</h2>
-        <span class="text-[10px] text-muted">按知识点覆盖与正确率计算</span>
+        <span class="text-[10px] text-muted">进度条按章节正确率绘制（未练显示 0%）</span>
       </div>
       <ul class="mt-3 space-y-3">
         <li v-for="chapter in plan?.chapters ?? []" :key="chapter.chapter_id">
           <div class="flex items-center justify-between text-[11px]">
             <span class="text-subink">{{ chapter.title }}</span>
             <span class="font-mono text-[10px] text-muted">
-              {{ chapter.concepts ? `${chapter.covered}/${chapter.concepts} 概念 · ${chapter.rate}%` : '暂无知识点' }}
+              {{
+                chapter.concepts
+                  ? chapter.covered
+                    ? `覆盖 ${chapter.covered}/${chapter.concepts} · 正确率 ${chapter.rate}%`
+                    : `覆盖 0/${chapter.concepts} · 未练`
+                  : '暂无知识点'
+              }}
             </span>
           </div>
           <div class="mt-1.5 h-1.5 overflow-hidden rounded-full bg-tint">
             <div
               class="h-full rounded-full transition-all duration-500"
-              :class="chapter.rate >= 80 ? 'bg-success/70' : chapter.rate >= 55 ? 'bg-brand/70' : 'bg-warn/75'"
-              :style="{ width: chapterPct(chapter.covered, chapter.concepts) + '%' }"
+              :class="
+                !chapter.covered
+                  ? 'bg-tint'
+                  : chapter.rate >= 80
+                    ? 'bg-success/70'
+                    : chapter.rate >= 55
+                      ? 'bg-brand/70'
+                      : 'bg-warn/75'
+              "
+              :style="{ width: (chapter.covered ? chapter.rate : 0) + '%' }"
             />
           </div>
         </li>

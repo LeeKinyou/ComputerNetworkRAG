@@ -65,12 +65,17 @@ function goAssignment(id?: string | null) {
       </button>
       <template v-else>
         <button
-          v-if="task.concept_id && task.action === 'learn'"
-          class="pill-btn h-7 bg-ink px-2.5 text-[10.5px] text-canvas hover:opacity-90"
+          v-if="task.concept_id && (task.action === 'learn' || task.action === 'review')"
+          class="pill-btn h-7 px-2.5 text-[10.5px]"
+          :class="
+            task.action === 'learn'
+              ? 'bg-ink text-canvas hover:opacity-90'
+              : 'border border-line bg-surface text-subink hover:border-brand/40 hover:text-brand'
+          "
           @click="goLearn(task.concept_id)"
         >
           <BookOpen :size="11" />
-          先学习
+          {{ task.action === 'learn' ? '先学习' : '看导学' }}
         </button>
         <button
           class="pill-btn h-7 border border-line bg-surface px-2.5 text-[10.5px] text-subink hover:border-brand/40 hover:text-brand"

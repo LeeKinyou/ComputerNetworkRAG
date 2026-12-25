@@ -9,6 +9,7 @@ import {
   Search,
   Sparkles,
   Waypoints,
+  X,
 } from 'lucide-vue-next'
 import { RouterLink, useRoute } from 'vue-router'
 import GraphCanvas from '@/components/GraphCanvas.vue'
@@ -250,11 +251,59 @@ const practiceLink = computed(() => {
   }
 })
 
+const searchFocused = ref(false)
+const searchNotice = ref('')
+
+const searchMatches = computed(() => {
+  const kw = query.value.trim().toLowerCase()
+  if (!kw) return []
+  const currentIds = new Set(nodes.value.map((n) => n.id))
+  const scored = allNodes.value
+    .filter((node) => {
+      const name = node.name.toLowerCase()
+      const desc = (node.desc ?? '').toLowerCase()
+      return name.includes(kw) || desc.includes(kw)
+    })
+    .map((node) => ({
+      node,
+      inScope: currentIds.has(node.id),
+      exactName: node.name.toLowerCase().includes(kw),
+    }))
+  scored.sort((a, b) => Number(b.inScope) - Number(a.inScope) || Number(b.exactName) - Number(a.exactName))
+  return scored.slice(0, 8)
+})
+
+function pickSearchNode(node: (typeof allNodes.value)[number], inScope: boolean) {
+  if (!inScope) scope.value = 'all'
+  selectedId.value = node.id
+  searchFocused.value = false
+  searchNotice.value = ''
+}
+
 function search() {
   const keyword = query.value.trim()
-  if (!keyword) return
-  const hit = nodes.value.find((node) => node.name.includes(keyword))
-  if (hit) selectedId.value = hit.id
+  if (!keyword) {
+    searchNotice.value = ''
+    return
+  }
+  const first = searchMatches.value[0]
+  if (first) {
+    pickSearchNode(first.node, first.inScope)
+  } else {
+    searchNotice.value = `未找到包含「${keyword}」的知识点`
+  }
+}
+
+function clearSearch() {
+  query.value = ''
+  searchNotice.value = ''
+  searchFocused.value = false
+}
+
+function onSearchBlur() {
+  window.setTimeout(() => {
+    searchFocused.value = false
+  }, 150)
 }
 
 function focusWeak() {
@@ -446,14 +495,59 @@ watch(currentKey, () => {
         <h1 class="text-[22px] font-semibold leading-tight tracking-[-0.025em] sm:text-[26px]">知识图谱</h1>
       </div>
       <div class="relative w-full sm:w-auto">
-        <Search :size="14" class="absolute left-3.5 top-1/2 -translate-y-1/2 text-muted" />
+        <Search :size="14" class="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 text-muted" />
         <input
           v-model="query"
           type="text"
-          placeholder="搜索知识点或主题"
-          class="h-9 w-full rounded-full border border-line bg-surface pl-9 pr-4 text-[12.5px] text-ink outline-none transition-colors placeholder:text-muted focus:border-brand/50 focus:ring-2 focus:ring-brand/10 sm:w-[248px]"
+          placeholder="搜索知识点或主题（如 tcp / cidr）"
+          class="h-9 w-full rounded-full border border-line bg-surface pl-9 pr-8 text-[12.5px] text-ink outline-none transition-colors placeholder:text-muted focus:border-brand/50 focus:ring-2 focus:ring-brand/10 sm:w-[272px]"
+          @focus="searchFocused = true"
+          @blur="onSearchBlur"
+          @input="searchNotice = ''"
           @keydown.enter="search"
+          @keydown.escape="clearSearch"
         />
+        <button
+          v-if="query"
+          type="button"
+          aria-label="清空搜索"
+          class="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted hover:text-ink"
+          @mousedown.prevent="clearSearch"
+        >
+          <X :size="13" />
+        </button>
+
+        <div
+          v-if="searchFocused && query.trim()"
+          class="absolute right-0 top-11 z-30 w-full overflow-hidden rounded-2xl border border-line bg-surface shadow-[0_16px_40px_-16px_rgba(16,24,40,0.3)] sm:w-[300px]"
+        >
+          <ul v-if="searchMatches.length" class="max-h-[260px] overflow-y-auto p-1.5">
+            <li v-for="match in searchMatches" :key="match.node.id">
+              <button
+                type="button"
+                class="flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-left transition-colors hover:bg-tint"
+                @mousedown.prevent="pickSearchNode(match.node, match.inScope)"
+              >
+                <div class="min-w-0">
+                  <p class="truncate text-[12px] font-medium text-ink">{{ match.node.name }}</p>
+                  <p v-if="match.node.desc" class="truncate text-[10px] text-muted">{{ match.node.desc }}</p>
+                </div>
+                <span
+                  v-if="!match.inScope"
+                  class="shrink-0 rounded-full bg-tint-soft px-2 py-0.5 text-[9.5px] text-muted"
+                >
+                  切到全部
+                </span>
+              </button>
+            </li>
+          </ul>
+          <p v-else class="px-3.5 py-3 text-[11px] text-muted">
+            没有匹配「{{ query.trim() }}」的知识点，换个关键词试试
+          </p>
+        </div>
+        <p v-else-if="searchNotice" class="mt-1 text-right text-[10.5px] text-warn">
+          {{ searchNotice }}
+        </p>
       </div>
     </div>
 

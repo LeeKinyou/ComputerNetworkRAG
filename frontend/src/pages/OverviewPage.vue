@@ -31,8 +31,10 @@ import { useStudent } from '@/composables/useStudent'
 import { useAuth } from '@/composables/useAuth'
 
 const { currentKey, current } = useStudent()
-const { user } = useAuth()
-const isTeacher = computed(() => user.value?.role === 'teacher')
+const { user, isTeacher, isTeacherAccount } = useAuth()
+const greetingName = computed(() =>
+  isTeacherAccount.value ? user.value?.display_name || '老师' : current.value.name || '同学',
+)
 
 const plan = ref<LearningPlan | null>(null)
 const concepts = ref<AnalyticsConcept[]>([])
@@ -59,10 +61,14 @@ async function load() {
     api.get<{ items: AnalyticsConcept[] }>(`/analytics/concepts${uqMark}`),
     api.get<{ items: PracticeAttemptRow[] }>(`/practice/attempts?limit=10${uqAmp}`),
     api.get<LearningTrend>(`/learning/trend?days=7${uqAmp}`),
-    api.get<AnalyticsOverview>('/analytics/overview'),
+    isTeacher.value ? api.get<AnalyticsOverview>('/analytics/overview') : Promise.resolve(null),
     api.get<WrongBook>(`/practice/wrongbook${uqMark}`),
-    api.get<{ covered_concepts: number; total_concepts: number }>('/analytics/concepts'),
-    api.get<{ items: PendingRun[] }>(`/runs/pending${uqMark}`),
+    isTeacher.value
+      ? api.get<{ covered_concepts: number; total_concepts: number }>('/analytics/concepts')
+      : Promise.resolve(null),
+    api.get<{ items: PendingRun[] }>(
+      isTeacherAccount.value ? '/runs/pending' : `/runs/pending${uqMark}`,
+    ),
   ])
 
   plan.value = pRes.status === 'fulfilled' ? pRes.value : null
@@ -71,8 +77,8 @@ async function load() {
   trend7.value = tRes.status === 'fulfilled' ? tRes.value : null
   overview.value = oRes.status === 'fulfilled' ? oRes.value : null
   wrongbook.value = wRes.status === 'fulfilled' ? wRes.value : null
-  classCovered.value = ccRes.status === 'fulfilled' ? ccRes.value.covered_concepts ?? 0 : 0
-  classTotal.value = ccRes.status === 'fulfilled' ? ccRes.value.total_concepts ?? 0 : 0
+  classCovered.value = ccRes.status === 'fulfilled' && ccRes.value ? ccRes.value.covered_concepts ?? 0 : 0
+  classTotal.value = ccRes.status === 'fulfilled' && ccRes.value ? ccRes.value.total_concepts ?? 0 : 0
   pendingRuns.value = prRes.status === 'fulfilled' ? prRes.value.items ?? [] : []
 
   if (pRes.status === 'rejected') {
@@ -118,10 +124,16 @@ const taskPath = (task: LearningTask) => {
   return { path: '/practice', query: task.concept_id ? { concept: task.concept_id } : {} }
 }
 
-/** 当前最需要收尾的一章：有知识点且正确率最低 */
+/** 当前最需要收尾的一章：优先已开始练习且未达掌握线的章节，其次未开练章节 */
 const focusChapter = computed(() => {
   const rows = (plan.value?.chapters ?? []).filter((row) => row.concepts > 0)
   if (!rows.length) return null
+  const inProgress = rows.filter((row) => row.covered > 0 && row.rate < 85)
+  if (inProgress.length) {
+    return [...inProgress].sort((a, b) => a.rate - b.rate)[0]
+  }
+  const untried = rows.filter((row) => row.covered === 0)
+  if (untried.length) return untried[0]
   return [...rows].sort((a, b) => a.rate - b.rate)[0]
 })
 
@@ -170,7 +182,8 @@ async function decide(run: PendingRun, approved: boolean) {
   deciding.value = run.run_id
   decisionError.value = ''
   try {
-    await api.post(`/runs/${run.run_id}/inputs?user_key=${currentKey.value}`, {
+    const q = !isTeacherAccount.value && currentKey.value ? `?user_key=${currentKey.value}` : ''
+    await api.post(`/runs/${run.run_id}/inputs${q}`, {
       input_id: input.input_id,
       approved,
     })
@@ -182,13 +195,12 @@ async function decide(run: PendingRun, approved: boolean) {
   }
 }
 const wrongCount = computed(() => wrongbook.value?.unresolved ?? 0)
-const wrongConcepts = computed(() => {
-  const ids = new Set<string>()
-  for (const item of wrongbook.value?.items ?? []) {
-    if (item.concept_id) ids.add(item.concept_id)
-  }
-  return Array.from(ids).slice(0, 4)
-})
+const wrongQuestionIds = computed(() =>
+  (wrongbook.value?.items ?? [])
+    .map((item) => item.question_id)
+    .filter(Boolean)
+    .slice(0, 15),
+)
 
 const recentAttempts = computed(() => attempts.value.slice(0, 5))
 
@@ -204,10 +216,24 @@ function timeLabel(value: string) {
 
 <template>
   <div class="animate-fade-up page">
+    <div
+      v-if="isTeacherAccount"
+      class="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-warn/30 bg-warn/8 px-4 py-2.5 text-[11.5px] text-warn"
+    >
+      <span>当前正在以教师身份只读预览学生「{{ current.name || currentKey }}」的工作台，不会改写该生学习数据。</span>
+      <RouterLink
+        to="/insights"
+        class="pill-btn h-7 border border-warn/30 bg-surface px-2.5 text-[10.5px] text-subink hover:text-ink"
+      >
+        返回学情分析
+        <ArrowRight :size="11" />
+      </RouterLink>
+    </div>
+
     <div class="flex flex-wrap items-end justify-between gap-4">
       <div>
         <p class="text-[11.5px] text-muted">
-          {{ greeting }}，{{ current.name }} · 计算机网络
+          {{ greeting }}，{{ greetingName }} · 计算机网络
         </p>
         <h1 class="mt-1 text-[22px] font-semibold leading-tight tracking-[-0.025em] sm:text-[26px]">
           {{ headline }}
@@ -315,16 +341,24 @@ function timeLabel(value: string) {
               <div>
                 <h3 class="text-[17px] font-semibold tracking-tight">{{ focusChapter.title }}</h3>
               </div>
-              <span class="font-mono text-[11px]" :class="focusChapter.rate < 60 ? 'text-warn' : 'text-muted'">
-                {{ focusChapter.rate }}%
+              <span class="font-mono text-[11px]" :class="focusChapter.covered && focusChapter.rate < 60 ? 'text-warn' : 'text-muted'">
+                {{ focusChapter.covered ? `正确率 ${focusChapter.rate}%` : '未练' }}
               </span>
             </div>
 
             <div class="mt-3 h-1.5 overflow-hidden rounded-full bg-tint">
               <div
                 class="h-full rounded-full"
-                :class="focusChapter.rate >= 80 ? 'bg-success' : focusChapter.rate >= 60 ? 'bg-brand' : 'bg-warn'"
-                :style="{ width: focusChapter.rate + '%' }"
+                :class="
+                  !focusChapter.covered
+                    ? 'bg-tint'
+                    : focusChapter.rate >= 80
+                      ? 'bg-success'
+                      : focusChapter.rate >= 60
+                        ? 'bg-brand'
+                        : 'bg-warn'
+                "
+                :style="{ width: (focusChapter.covered ? focusChapter.rate : 0) + '%' }"
               />
             </div>
 
@@ -424,7 +458,7 @@ function timeLabel(value: string) {
           </div>
         </section>
 
-        <section v-else class="surface overflow-hidden">
+        <section class="surface overflow-hidden">
           <header class="flex items-center justify-between border-b border-line px-4 py-3">
             <div class="flex items-center gap-1.5 text-[11.5px] text-subink">
               <BookMarked :size="13" />
@@ -441,10 +475,18 @@ function timeLabel(value: string) {
             </p>
             <div class="mt-3 flex gap-2">
               <RouterLink
-                :to="wrongConcepts.length ? { path: '/practice', query: { concepts: wrongConcepts.join(',') } } : '/wrongbook'"
+                v-if="wrongCount && wrongQuestionIds.length"
+                :to="{ path: '/practice', query: { questions: wrongQuestionIds.join(',') } }"
                 class="pill-btn h-8 flex-1 justify-center bg-ink text-[11px] text-canvas hover:opacity-90"
               >
-                全部重练
+                重做错题
+              </RouterLink>
+              <RouterLink
+                v-else
+                to="/practice"
+                class="pill-btn h-8 flex-1 justify-center bg-ink text-[11px] text-canvas hover:opacity-90"
+              >
+                去练习中心
               </RouterLink>
               <RouterLink
                 to="/wrongbook"

@@ -225,21 +225,26 @@ const hotList = computed(() =>
   (stats.value?.hot_questions ?? []).map((item) => ({ q: item.question, count: item.count })),
 )
 
-/** 真实作业汇总：统计已发布作业、累计提交、待批与平均分 */
+/** 真实作业汇总：按已批提交加权计算平均得分率 %，避免不同满分作业直接相加 */
 const assignmentSummary = computed(() => {
   const published = assignments.value.filter((row) => row.status === 'published')
   const submitted = assignments.value.reduce((sum, row) => sum + (row.submitted_count ?? 0), 0)
   const ungraded = assignments.value.reduce((sum, row) => sum + (row.ungraded_count ?? 0), 0)
-  const scored = assignments.value.filter((row) => typeof row.avg_score === 'number')
-  const avg = scored.length
-    ? Math.round(scored.reduce((sum, row) => sum + (row.avg_score ?? 0), 0) / scored.length)
-    : null
+  let weightedScore = 0
+  let weightedMax = 0
+  for (const row of assignments.value) {
+    if (typeof row.avg_score === 'number' && row.graded_count && row.total_score) {
+      weightedScore += row.avg_score * row.graded_count
+      weightedMax += row.total_score * row.graded_count
+    }
+  }
+  const avgRate = weightedMax > 0 ? Math.round((weightedScore * 100) / weightedMax) : null
   return {
     total: assignments.value.length,
     published: published.length,
     submitted,
     ungraded,
-    avg,
+    avgRate,
   }
 })
 
@@ -260,8 +265,19 @@ const weakest = computed(() => classWeak.value[0] ?? null)
 const teachingSuggestion = computed(() => {
   const parts: string[] = []
   if (weakest.value) {
-    const who = scope.value ? `${scopeName.value}在` : `全班（${weakest.value.weak_students} 人薄弱）在`
-    parts.push(`${who}「${weakest.value.title}」正确率偏低（${weakest.value.rate}%），建议结合例题重点复讲并安排专项练习。`)
+    if (scope.value) {
+      parts.push(
+        `${scopeName.value}在「${weakest.value.title}」正确率偏低（${weakest.value.rate}%），建议结合例题重点复讲并安排专项巩固。`,
+      )
+    } else if (weakest.value.rate < 60) {
+      parts.push(
+        `全班在「${weakest.value.title}」整体正确率偏低（${weakest.value.rate}%，${weakest.value.weak_students} 人薄弱），建议课上结合例题重点复讲。`,
+      )
+    } else {
+      parts.push(
+        `「${weakest.value.title}」全班均分 ${weakest.value.rate}%，但有 ${weakest.value.weak_students} 名同学低于 60%，建议针对性辅导。`,
+      )
+    }
   }
   if (!scope.value && hotQuestion.value) {
     parts.push(`高频提问集中在「${hotQuestion.value}」（${hotCount.value} 次），可在课上统一梳理。`)
@@ -493,7 +509,7 @@ function exportCsv() {
                   class="ml-2 shrink-0 font-mono text-[10px]"
                   :class="
                     concept.state === 'weak'
-                      ? 'text-[#B9761D]'
+                      ? 'text-warn'
                       : concept.state === 'mastered'
                         ? 'text-success'
                         : 'text-muted'
@@ -511,7 +527,7 @@ function exportCsv() {
               </div>
               <p class="mt-1 text-[9.5px] text-muted">
                 {{ concept.attempts }} 次作答 · {{ scope ? '本人' : `${concept.students} 人` }}
-                <span v-if="concept.weak_students && !scope" class="text-[#B9761D]">
+                <span v-if="concept.weak_students && !scope" class="text-warn">
                   · {{ concept.weak_students }} 人薄弱
                 </span>
               </p>
@@ -528,7 +544,9 @@ function exportCsv() {
               <MessageSquareText :size="14" class="text-muted" />
               <h2 class="text-[12.5px] font-medium">高频问题</h2>
             </div>
-            <span class="text-[10px] text-muted">{{ rangeLabel }}按提问次数排序</span>
+            <span class="text-[10px] text-muted">
+              {{ scope ? `全班${rangeLabel}提问 · 不随学生切换` : `${rangeLabel}按提问次数排序` }}
+            </span>
           </header>
           <ul v-if="hotList.length" class="p-2">
             <li
@@ -595,7 +613,7 @@ function exportCsv() {
               @click="generatePaper"
             >
               <Sparkles :size="12" />
-              一键生成练习
+              预览薄弱点专项题
             </button>
           </div>
         </section>
@@ -606,7 +624,7 @@ function exportCsv() {
               <ClipboardList :size="13" class="text-muted" />
               <h2 class="text-[11.5px] font-medium">作业批改概览</h2>
             </div>
-            <span class="text-[9.5px] text-muted">{{ assignmentSummary.published }} 份进行中</span>
+            <span class="text-[9.5px] text-muted">全班累计 · {{ assignmentSummary.published }} 份进行中</span>
           </header>
           <div class="grid grid-cols-3 divide-x divide-line border-b border-line text-center">
             <div class="px-2 py-3">
@@ -620,8 +638,10 @@ function exportCsv() {
               </p>
             </div>
             <div class="px-2 py-3">
-              <p class="text-[9.5px] text-muted">平均分</p>
-              <p class="mt-1 text-[16px] font-semibold leading-none">{{ assignmentSummary.avg ?? '—' }}</p>
+              <p class="text-[9.5px] text-muted">平均得分率</p>
+              <p class="mt-1 text-[16px] font-semibold leading-none">
+                {{ assignmentSummary.avgRate !== null ? `${assignmentSummary.avgRate}%` : '—' }}
+              </p>
             </div>
           </div>
           <div class="p-3">

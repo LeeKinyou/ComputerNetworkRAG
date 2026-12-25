@@ -19,10 +19,12 @@ import { RouterLink, useRoute } from 'vue-router'
 import { ApiError, api } from '@/api/client'
 import type {
   AttemptResult,
+  ErrorTypeStat,
   PracticeQuestion,
   SubnetDrillCheckResult,
   SubnetDrillItem,
 } from '@/api/client'
+import { useAuth } from '@/composables/useAuth'
 import { useStudent } from '@/composables/useStudent'
 
 interface SkippedReveal {
@@ -34,6 +36,7 @@ interface SkippedReveal {
 const COURSE_ID = 'course_cn'
 const route = useRoute()
 const { currentKey } = useStudent()
+const { isTeacherAccount } = useAuth()
 
 const practiceMode = ref<'choice' | 'subnet'>(route.query.mode === 'subnet' ? 'subnet' : 'choice')
 
@@ -75,6 +78,25 @@ const drillInputs = reactive<
   Record<string, { network: string; broadcast: string; usable: string }>
 >({})
 const drillResults = reactive<Record<string, SubnetDrillCheckResult>>({})
+const myDrillTotal = ref(0)
+const myDrillWrong = ref(0)
+const myDrillErrors = ref<ErrorTypeStat[]>([])
+
+async function loadMyDrillStats() {
+  try {
+    const q = !isTeacherAccount.value && currentKey.value ? `?user_key=${currentKey.value}` : ''
+    const res = await api.get<{ total_drills: number; wrong_drills: number; items: ErrorTypeStat[] }>(
+      `/analytics/error-types${q}`,
+    )
+    myDrillTotal.value = res.total_drills ?? 0
+    myDrillWrong.value = res.wrong_drills ?? 0
+    myDrillErrors.value = (res.items ?? []).filter((item) => item.count > 0)
+  } catch {
+    myDrillTotal.value = 0
+    myDrillWrong.value = 0
+    myDrillErrors.value = []
+  }
+}
 
 const current = computed(() => questions.value[index.value])
 const currentResult = computed(() => (current.value ? results[current.value.id] : undefined))
@@ -221,8 +243,9 @@ async function startSubnetDrill() {
 
 function switchMode(nextMode: 'choice' | 'subnet') {
   practiceMode.value = nextMode
-  if (nextMode === 'subnet' && !drills.value.length) {
-    void startSubnetDrill()
+  if (nextMode === 'subnet') {
+    void loadMyDrillStats()
+    if (!drills.value.length) void startSubnetDrill()
   }
 }
 
@@ -266,12 +289,13 @@ async function submit() {
     const result = await api.post<AttemptResult>('/practice/attempts', {
       question_id: question.id,
       answer: selected.value,
-      user_key: currentKey.value || undefined,
+      user_key: isTeacherAccount.value ? undefined : currentKey.value || undefined,
+      dry_run: isTeacherAccount.value,
     })
     results[question.id] = result
-    cumulative.value = result.stats
-    if (result.correct) notify('答对了')
-    else notify('记下来，稍后复习')
+    if (!result.dry_run) cumulative.value = result.stats
+    if (result.correct) notify(result.dry_run ? '答对了（演示模式不计入学生记录）' : '答对了')
+    else notify(result.dry_run ? '已展示解析（演示模式不计入错题）' : '记下来，稍后复习')
   } catch (error) {
     notify(error instanceof ApiError ? error.message : '提交失败')
   } finally {
@@ -298,23 +322,38 @@ async function submitDrill() {
   const drill = currentDrill.value
   if (!drill || drillSubmitting.value || drillResults[drill.id]) return
   const form = currentDrillForm.value
-  if (!form.network.trim() && !form.broadcast.trim() && !form.usable.trim()) {
+  const netStr = String(form.network ?? '').trim()
+  const bcastStr = String(form.broadcast ?? '').trim()
+  const usableStr = String(form.usable ?? '').trim()
+  if (!netStr && !bcastStr && !usableStr) {
     notify('请先填写网络地址、广播地址或可用主机数')
+    return
+  }
+  if (usableStr !== '' && !/^\d+$/.test(usableStr)) {
+    notify('可用主机数请填写非负整数（如 30）')
     return
   }
   drillSubmitting.value = true
   try {
-    const usableVal = form.usable.trim() === '' ? null : Number(form.usable.trim())
+    const usableVal = usableStr === '' ? null : Number.parseInt(usableStr, 10)
     const res = await api.post<SubnetDrillCheckResult>('/practice/subnet-drill/check', {
       ip: drill.ip,
       prefix: drill.prefix,
-      network_address: form.network.trim(),
-      broadcast_address: form.broadcast.trim(),
-      usable_host_count: usableVal !== null && !Number.isNaN(usableVal) ? usableVal : null,
-      user_key: currentKey.value || undefined,
+      network_address: netStr,
+      broadcast_address: bcastStr,
+      usable_host_count: usableVal,
+      user_key: isTeacherAccount.value ? undefined : currentKey.value || undefined,
+      dry_run: isTeacherAccount.value,
     })
     drillResults[drill.id] = res
-    notify(res.correct ? '计算完全正确' : res.error_label || '部分字段有偏差，看下方定位')
+    if (!isTeacherAccount.value) void loadMyDrillStats()
+    notify(
+      res.correct
+        ? isTeacherAccount.value
+          ? '计算完全正确（演示模式不写入记录）'
+          : '计算完全正确'
+        : res.error_label || '部分字段有偏差，看下方定位',
+    )
   } catch (error) {
     notify(error instanceof ApiError ? error.message : '判分失败')
   } finally {
@@ -381,13 +420,19 @@ function onKeydown(event: KeyboardEvent) {
 
 onMounted(() => {
   void loadChapters().then(() => start())
-  if (practiceMode.value === 'subnet') void startSubnetDrill()
+  if (practiceMode.value === 'subnet') {
+    void loadMyDrillStats()
+    void startSubnetDrill()
+  }
   window.addEventListener('keydown', onKeydown)
 })
 
 watch(currentKey, () => {
   void start()
-  if (practiceMode.value === 'subnet') void startSubnetDrill()
+  if (practiceMode.value === 'subnet') {
+    void loadMyDrillStats()
+    void startSubnetDrill()
+  }
 })
 
 watch(
@@ -450,6 +495,13 @@ onUnmounted(() => {
           错题本
         </RouterLink>
       </div>
+    </div>
+
+    <div
+      v-if="isTeacherAccount"
+      class="mt-3 rounded-2xl border border-brand/25 bg-brand-soft/60 px-4 py-2.5 text-[11.5px] text-brand"
+    >
+      教师预览模式：可正常试做选择题与子网计算题并查看解析，作答结果仅作演示，不会计入任何学生的正确率、错题本或学情统计。
     </div>
 
     <!-- ==================== 模式 A：选择题练习 ==================== -->
@@ -974,11 +1026,18 @@ onUnmounted(() => {
                 可用主机数
                 <input
                   v-model="currentDrillForm.usable"
-                  type="number"
-                  min="0"
+                  type="text"
+                  inputmode="numeric"
                   :disabled="Boolean(currentDrillResult)"
                   placeholder="如 30"
                   class="h-10 rounded-xl border bg-surface px-3 font-mono text-[12.5px] text-ink outline-none transition focus:border-brand/60 disabled:opacity-80"
+                  :class="
+                    currentDrillResult
+                      ? currentDrillResult.fields.usable
+                        ? 'border-success/60 bg-success/5'
+                        : 'border-[#E36A6A]/60 bg-[#E36A6A]/5'
+                      : 'border-line'
+                  "
                   @keydown.enter="submitDrill"
                 />
                 <span
@@ -1076,9 +1135,42 @@ onUnmounted(() => {
           </section>
 
           <section class="surface p-4">
+            <div class="flex items-center justify-between">
+              <h2 class="text-[11.5px] font-medium text-ink">
+                {{ isTeacherAccount ? '全班子网错因统计' : '我的子网错因诊断' }}
+              </h2>
+              <span class="font-mono text-[10px] text-muted">累计 {{ myDrillTotal }} 题</span>
+            </div>
+            <div v-if="myDrillTotal > 0" class="mt-2.5">
+              <p class="text-[10.5px] text-muted">
+                累计正确率
+                <span class="font-mono font-medium text-ink">
+                  {{ Math.round(((myDrillTotal - myDrillWrong) * 100) / myDrillTotal) }}%
+                </span>
+                （错 {{ myDrillWrong }} 题）
+              </p>
+              <div v-if="myDrillErrors.length" class="mt-2.5 space-y-2">
+                <div v-for="e in myDrillErrors" :key="e.key">
+                  <div class="flex items-center justify-between text-[10px]">
+                    <span class="text-subink" :title="e.detail">{{ e.label }}</span>
+                    <span class="font-mono text-muted">{{ e.pct }}%（{{ e.count }}）</span>
+                  </div>
+                  <div class="mt-1 h-1 overflow-hidden rounded-full bg-tint">
+                    <div class="h-full rounded-full bg-warn/80" :style="{ width: `${e.pct}%` }" />
+                  </div>
+                </div>
+              </div>
+              <p v-else class="mt-2 text-[10.5px] text-success">目前全部算对，继续保持！</p>
+            </div>
+            <p v-else class="mt-2 text-[10.5px] text-muted">
+              完成几道子网计算题后，这里会自动归因你的块对齐、广播边界和主机数失误，并同步更新 CIDR/子网掩码掌握度。
+            </p>
+          </section>
+
+          <section class="surface p-4">
             <h2 class="text-[11.5px] font-medium text-ink">速算提示</h2>
             <ul class="mt-2 list-disc space-y-1.5 pl-4 text-[11px] leading-relaxed text-muted">
-              <li>块大小 = <code class="font-mono text-subink">2^(32 - 前缀)</code>（例如 `/27` 块大小为 32）。</li>
+              <li>块大小 = <code class="font-mono text-subink">2^(32 - 前缀)</code>（例如 <code class="font-mono text-subink">/27</code> 块大小为 32）。</li>
               <li>网络地址必须是块大小的整数倍，把主机位全部置 0。</li>
               <li>广播地址 = 网络地址 + 块大小 − 1，常规局域网可用主机 = 块大小 − 2。</li>
             </ul>

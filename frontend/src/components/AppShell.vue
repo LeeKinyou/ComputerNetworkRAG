@@ -33,11 +33,17 @@ import { useStudent } from '@/composables/useStudent'
 const route = useRoute()
 const router = useRouter()
 const { currentKey, current, students, setStudent } = useStudent()
-const { user, authEnabled, logout } = useAuth()
+const { user, authEnabled, isTeacher, isTeacherAccount, logout } = useAuth()
 
-const isTeacher = computed(() => user.value?.role === 'teacher')
-/** 教师可切学生；关闭鉴权的本地演示模式也保留下拉。 */
-const canSwitch = computed(() => isTeacher.value || !authEnabled.value)
+/** 教师视角下仅在支持按学生只读预览的页面展示学生切换器，避免在学情/作业/问答等页造成身份错觉。 */
+const PREVIEWABLE_ROUTES = new Set(['overview', 'path', 'graph', 'learn', 'wrongbook', 'progress'])
+const showStudentSwitcher = computed(() => {
+  if (!students.value.length) return false
+  if (!authEnabled.value) return true
+  if (isTeacherAccount.value) return PREVIEWABLE_ROUTES.has(String(route.name))
+  return false
+})
+const teacherDisplayName = computed(() => user.value?.display_name || '教师')
 
 function onStudentChange(event: Event) {
   setStudent((event.target as HTMLSelectElement).value)
@@ -51,37 +57,38 @@ async function onLogout() {
 const { isDark, toggle } = useTheme()
 
 const navGroups = computed(() => {
-  const groups = [
-    {
-      title: '学习主线',
-      items: [
-        { to: '/', label: '工作台', icon: LayoutDashboard },
-        { to: '/chat', label: '智能问答', icon: Bot },
-        { to: '/assignments', label: '作业', icon: ClipboardList },
-        { to: '/practice', label: '练习中心', icon: PenLine },
-        { to: '/graph', label: '知识图谱', icon: Waypoints },
-        { to: '/documents', label: '知识库', icon: BookOpen },
-      ],
-    },
-    {
-      title: '复盘与档案',
-      items: [
-        { to: '/path', label: '学习计划', icon: RouteIcon },
-        { to: '/wrongbook', label: '错题本', icon: BookMarked },
-        { to: '/progress', label: '学习报告', icon: TrendingUp },
-        { to: '/profile', label: '我的', icon: UserRound },
-      ],
-    },
-  ]
-  if (isTeacher.value) {
-    groups.push({
-      title: '教师视图',
-      items: [
-        { to: '/insights', label: '学情分析', icon: BarChart3 },
-        { to: '/screen', label: '演示大屏', icon: Monitor },
-      ],
-    })
+  const teacherGroup = {
+    title: '教师视图',
+    items: [
+      { to: '/insights', label: '学情分析', icon: BarChart3 },
+      { to: '/screen', label: '教师看板', icon: Monitor },
+    ],
   }
+  const mainGroup = {
+    title: '学习主线',
+    items: [
+      { to: '/', label: '工作台', icon: LayoutDashboard },
+      { to: '/chat', label: '智能问答', icon: Bot },
+      { to: '/assignments', label: '作业', icon: ClipboardList },
+      { to: '/practice', label: '练习中心', icon: PenLine },
+      { to: '/graph', label: '知识图谱', icon: Waypoints },
+      { to: '/documents', label: '知识库', icon: BookOpen },
+    ],
+  }
+  const archiveGroup = {
+    title: '复盘与档案',
+    items: [
+      { to: '/path', label: '学习计划', icon: RouteIcon },
+      { to: '/wrongbook', label: '错题本', icon: BookMarked },
+      { to: '/progress', label: '学习报告', icon: TrendingUp },
+      { to: '/profile', label: '我的', icon: UserRound },
+    ],
+  }
+  if (isTeacherAccount.value) {
+    return [teacherGroup, mainGroup, archiveGroup]
+  }
+  const groups = [mainGroup, archiveGroup]
+  if (isTeacher.value) groups.push(teacherGroup)
   return groups
 })
 
@@ -227,19 +234,19 @@ function onGlobalKeydown(event: KeyboardEvent) {
   }
 }
 
-// 左下角运行环境标识：按 /health 的真实后端显示，不写死 SQLite
-const dbBackend = ref('')
-const backendTitle = computed(() => {
-  if (dbBackend.value === 'postgresql') return 'PostgreSQL · 单进程'
-  if (dbBackend.value === 'sqlite') return 'SQLite · 单进程'
-  return '单进程 · 单端口'
+// 左下角服务健康状态：面向师生展示简洁状态，不暴露底层数据库运维术语
+const serviceHealthy = ref<boolean | null>(null)
+const serviceStatusText = computed(() => {
+  if (serviceHealthy.value === true) return '服务运行正常'
+  if (serviceHealthy.value === false) return '服务连接异常'
+  return '连接检测中…'
 })
 async function loadHealth() {
   try {
-    const health = await api.get<{ db_backend?: string }>('/health')
-    dbBackend.value = health.db_backend ?? ''
+    const health = await api.get<{ status?: string }>('/health')
+    serviceHealthy.value = health.status === 'ok'
   } catch {
-    dbBackend.value = ''
+    serviceHealthy.value = false
   }
 }
 
@@ -265,7 +272,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
         </div>
       </div>
 
-      <nav class="flex flex-col gap-0.5 p-2.5">
+      <nav class="flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto p-2.5">
         <template v-for="(group, gi) in navGroups" :key="gi">
           <div
             v-if="group.title"
@@ -292,8 +299,11 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
 
       <div class="mt-auto px-4 py-3">
         <div class="flex items-center gap-1.5 text-[10.5px] text-muted">
-          <span class="h-1.5 w-1.5 rounded-full bg-success" />
-          {{ backendTitle }}
+          <span
+            class="h-1.5 w-1.5 rounded-full"
+            :class="serviceHealthy === false ? 'bg-warn' : 'bg-success'"
+          />
+          {{ serviceStatusText }}
         </div>
       </div>
     </aside>
@@ -338,25 +348,50 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
             <HelpCircle :size="16" />
           </button>
           <label
-            v-if="canSwitch"
-            class="flex h-7 min-w-0 items-center gap-1.5 rounded-full bg-brand-soft pl-1 pr-1.5 sm:ml-1"
-            :title="isTeacher ? `教师 · 可切换学生` : current.note"
+            v-if="showStudentSwitcher"
+            class="flex h-7 min-w-0 items-center gap-1.5 rounded-full pl-1.5 pr-1.5 sm:ml-1"
+            :class="isTeacherAccount ? 'border border-warn/30 bg-warn/10' : 'bg-brand-soft'"
+            :title="isTeacherAccount ? '当前为只读预览学生视角，不会修改该生记录' : current.note"
           >
-            <span class="grid h-5 w-5 shrink-0 place-items-center rounded-full bg-brand text-[10px] font-semibold text-white">
-              {{ isTeacher ? '师' : current.initial }}
+            <span
+              class="hidden text-[10px] font-medium sm:inline"
+              :class="isTeacherAccount ? 'text-warn' : 'text-brand'"
+            >
+              {{ isTeacherAccount ? '预览' : '' }}
+            </span>
+            <span
+              v-if="!isTeacherAccount"
+              class="grid h-5 w-5 shrink-0 place-items-center rounded-full bg-brand text-[10px] font-semibold text-white"
+            >
+              {{ current.initial }}
             </span>
             <select
               :value="currentKey"
               aria-label="切换当前学生"
-              class="h-7 max-w-[68px] cursor-pointer appearance-none truncate bg-transparent pr-3 text-[11px] font-semibold text-brand outline-none sm:max-w-none"
+              class="h-7 max-w-[84px] cursor-pointer appearance-none truncate bg-transparent pr-3 text-[11px] font-semibold outline-none sm:max-w-none"
+              :class="isTeacherAccount ? 'text-warn' : 'text-brand'"
               @change="onStudentChange"
             >
               <option v-for="s in students" :key="s.key" :value="s.key">{{ s.name }}</option>
             </select>
-            <ChevronDown :size="11" class="-ml-3.5 shrink-0 text-brand" />
+            <ChevronDown
+              :size="11"
+              class="pointer-events-none -ml-3.5 shrink-0"
+              :class="isTeacherAccount ? 'text-warn' : 'text-brand'"
+            />
           </label>
           <span
-            v-else
+            v-if="isTeacherAccount"
+            class="ml-1 flex h-7 shrink-0 items-center gap-1.5 rounded-full bg-brand-soft pl-1 pr-2.5"
+            title="当前登录账号：教师"
+          >
+            <span class="grid h-5 w-5 place-items-center rounded-full bg-brand text-[10px] font-semibold text-white">
+              师
+            </span>
+            <span class="hidden text-[11px] font-semibold text-brand sm:inline">{{ teacherDisplayName }}</span>
+          </span>
+          <span
+            v-else-if="!showStudentSwitcher && current.name"
             class="ml-1 flex h-7 shrink-0 items-center gap-1.5 rounded-full bg-brand-soft pl-1 pr-2.5"
             :title="current.note"
           >
@@ -475,23 +510,28 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
           </div>
 
           <label
-            v-if="canSwitch"
+            v-if="showStudentSwitcher"
             class="flex items-center justify-between rounded-xl px-2 py-1.5"
           >
-            <span class="text-[12.5px] text-subink">{{ isTeacher ? '切换查看的学生' : '当前学生' }}</span>
-            <span class="flex h-7 items-center gap-1.5 rounded-full bg-brand-soft pl-1 pr-1.5">
-              <span class="grid h-5 w-5 place-items-center rounded-full bg-brand text-[10px] font-semibold text-white">
-                {{ isTeacher ? '师' : current.initial }}
-              </span>
+            <span class="text-[12.5px] text-subink">{{ isTeacherAccount ? '只读预览学生' : '当前学生' }}</span>
+            <span
+              class="flex h-7 items-center gap-1.5 rounded-full pl-2 pr-1.5"
+              :class="isTeacherAccount ? 'bg-warn/10' : 'bg-brand-soft'"
+            >
               <select
                 :value="currentKey"
-                class="h-7 cursor-pointer appearance-none bg-transparent pr-3 text-[11.5px] font-semibold text-brand outline-none"
+                class="h-7 cursor-pointer appearance-none bg-transparent pr-3 text-[11.5px] font-semibold outline-none"
+                :class="isTeacherAccount ? 'text-warn' : 'text-brand'"
                 aria-label="切换当前学生"
                 @change="onStudentChange"
               >
                 <option v-for="s in students" :key="s.key" :value="s.key">{{ s.name }}</option>
               </select>
-              <ChevronDown :size="11" class="-ml-3.5 text-brand" />
+              <ChevronDown
+                :size="11"
+                class="pointer-events-none -ml-3.5"
+                :class="isTeacherAccount ? 'text-warn' : 'text-brand'"
+              />
             </span>
           </label>
 
@@ -505,8 +545,11 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
           </button>
 
           <div class="flex items-center gap-1.5 px-2 pt-1 text-[10.5px] text-muted">
-            <span class="h-1.5 w-1.5 rounded-full bg-success" />
-            {{ backendTitle }}
+            <span
+              class="h-1.5 w-1.5 rounded-full"
+              :class="serviceHealthy === false ? 'bg-warn' : 'bg-success'"
+            />
+            {{ serviceStatusText }}
           </div>
         </div>
       </aside>
@@ -553,8 +596,8 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
             </div>
           </div>
           <div class="flex items-center justify-between border-t border-line pt-3 text-[10.5px] text-muted">
-            <span>运行模式</span>
-            <span class="font-mono text-subink">{{ backendTitle }}</span>
+            <span>服务状态</span>
+            <span class="text-subink">{{ serviceStatusText }}</span>
           </div>
         </div>
       </div>
