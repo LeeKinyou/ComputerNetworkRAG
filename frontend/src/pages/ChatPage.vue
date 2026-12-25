@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import MarkdownIt from 'markdown-it'
 import {
   Activity,
+  ArrowDown,
   ArrowUp,
   AtSign,
   Check,
@@ -15,6 +15,7 @@ import {
   FileText,
   ListChecks,
   Package,
+  Pencil,
   PenLine,
   Plus,
   Quote,
@@ -22,12 +23,15 @@ import {
   Search,
   ShieldAlert,
   Sparkles,
+  Square,
   StickyNote,
+  Trash2,
   Wrench,
   X,
 } from 'lucide-vue-next'
 import type { Artifact, CalcCard, PendingApproval, PlanItem, SourceRef, TaskStatus, TaskStep } from '@/mock/workbench'
 import { artifactLabel } from '@/mock/workbench'
+import { renderMarkdown } from '@/utils/markdown'
 import {
   ApiError,
   api,
@@ -40,6 +44,7 @@ import {
   type SessionSummary,
   type StudyNoteDto,
 } from '@/api/client'
+import { useAuth } from '@/composables/useAuth'
 import { useStudent } from '@/composables/useStudent'
 
 interface ChatTurn {
@@ -57,6 +62,7 @@ interface ChatTurn {
   calc?: CalcCard
   pending?: PendingApproval | null
   lastSeq?: number
+  elapsedMs?: number
 }
 
 interface ChatThread {
@@ -83,6 +89,11 @@ const COURSE_ID = 'course_cn'
 const route = useRoute()
 const router = useRouter()
 const { currentKey } = useStudent()
+const { user, isTeacherAccount } = useAuth()
+/** 教师问答与笔记归属教师本人账号，不借壳写入学生记录。 */
+const chatOwnerKey = computed(() =>
+  isTeacherAccount.value ? user.value?.user_key || 'teacher' : currentKey.value,
+)
 
 const threads = ref<ChatThread[]>([])
 const selectedId = ref('')
@@ -102,6 +113,15 @@ const savedRunIds = ref<Set<string>>(new Set())
 const savingRunId = ref('')
 const mode = ref<'rag' | 'agent'>(route.query.mode === 'rag' ? 'rag' : 'agent')
 const streaming = ref(false)
+const cancelling = ref(false)
+const activeController = ref<AbortController | null>(null)
+const activeRunId = ref('')
+const userScrolledUp = ref(false)
+
+/** 会话重命名 / 删除状态 */
+const editingSessionId = ref('')
+const editingTitle = ref('')
+const confirmDeleteSessionId = ref('')
 
 /** 真实课程元数据：用于章节归属展示、「去练相关题」匹配与 `@` 引用选择器。 */
 const chapterTitles = ref<Record<string, string>>({})
@@ -110,8 +130,11 @@ const conceptIndex = ref<{ id: string; name: string; chapterId: string | null }[
 const refOptions = ref<RefOption[]>([])
 const refPickerOpen = ref(false)
 const refKeyword = ref('')
+const refActiveIndex = ref(0)
+const refSearchInputRef = ref<HTMLInputElement | null>(null)
+const refPickerEl = ref<HTMLDivElement | null>(null)
+const atTriggerPos = ref<number | null>(null)
 
-const markdown = new MarkdownIt({ html: false, linkify: true, breaks: true })
 const tabs = [
   { key: 'plan' as const, label: '计划', icon: ListChecks },
   { key: 'artifact' as const, label: '产物', icon: Package },
@@ -166,18 +189,33 @@ const activeChapterLabel = computed(() => {
 
 const filteredRefs = computed(() => {
   const q = refKeyword.value.trim().toLowerCase()
-  const list = q
-    ? refOptions.value.filter((item) => item.label.toLowerCase().includes(q))
-    : refOptions.value
-  return list.slice(0, 10)
+  const docs = refOptions.value.filter(
+    (item) => item.kind === 'document' && (!q || item.label.toLowerCase().includes(q)),
+  )
+  const concepts = refOptions.value.filter(
+    (item) => item.kind === 'concept' && (!q || item.label.toLowerCase().includes(q)),
+  )
+  if (q) return [...concepts, ...docs].slice(0, 12)
+  // 未输关键词时文档和知识点各展示 6 条，防止前 10 条全被文档占满
+  return [...docs.slice(0, 6), ...concepts.slice(0, 6)]
+})
+
+watch(refKeyword, () => {
+  refActiveIndex.value = 0
 })
 
 function renderMd(text: string): string {
-  return markdown.render(text || '')
+  return renderMarkdown(text)
 }
 
 function turnTotalMs(turn: ChatTurn): number {
+  if (typeof turn.elapsedMs === 'number' && turn.elapsedMs > 0) return turn.elapsedMs
   return turn.steps.reduce((sum, step) => sum + (step.ms ?? 0), 0)
+}
+
+function formatDuration(ms: number): string {
+  if (ms >= 1000) return `${(ms / 1000).toFixed(1)}s`
+  return `${ms}ms`
 }
 
 function turnToolCount(turn: ChatTurn): number {
@@ -223,12 +261,20 @@ function calcOf(turn: ChatTurn) {
 
 function blocksOf(turn: ChatTurn) {
   const info = calcOf(turn)
-  if (info.prefix < 24 || info.prefix > 30) return []
+  // /24 占满整个 C 类 0–255 块，无需再切分；/25–/30 在当前 /24 边界内按真实块位展示
+  if (info.prefix < 25 || info.prefix > 30) return []
   const size = 2 ** (32 - info.prefix)
-  const start = Math.floor(ipToInt(info.ip) / size) * size
-  return Array.from({ length: 4 }, (_, i) => {
-    const addr = (start + i * size) >>> 0
-    return { label: intToIp(addr).split('.').pop() ?? '0', active: i === 0 }
+  const ipInt = ipToInt(info.ip)
+  const base24 = (ipInt & 0xffffff00) >>> 0
+  const totalBlocks = Math.floor(256 / size)
+  const currentIdx = Math.floor(((ipInt - base24) >>> 0) / size)
+  const windowSize = Math.min(4, totalBlocks)
+  let startIdx = Math.max(0, currentIdx - Math.floor(windowSize / 2))
+  if (startIdx + windowSize > totalBlocks) startIdx = Math.max(0, totalBlocks - windowSize)
+  const activeNet = ipToInt(info.network)
+  return Array.from({ length: windowSize }, (_, i) => {
+    const addr = (base24 + (startIdx + i) * size) >>> 0
+    return { label: intToIp(addr).split('.').pop() ?? '0', active: addr === activeNet }
   })
 }
 
@@ -250,20 +296,68 @@ watch(input, () => {
   void nextTick(autoResize)
 })
 
-function scrollToBottom() {
+function scrollToBottom(force = false) {
+  if (!force && userScrolledUp.value) return
   void nextTick(() => {
     const el = threadScrollRef.value
-    if (el) el.scrollTop = el.scrollHeight
+    if (el) {
+      el.scrollTop = el.scrollHeight
+      userScrolledUp.value = false
+    }
   })
 }
 
+function onThreadScroll() {
+  const el = threadScrollRef.value
+  if (!el) return
+  userScrolledUp.value = el.scrollHeight - el.scrollTop - el.clientHeight > 80
+}
+
+function abortActiveStream() {
+  if (activeController.value) {
+    activeController.value.abort()
+    activeController.value = null
+  }
+  activeRunId.value = ''
+  streaming.value = false
+  cancelling.value = false
+}
+
+async function stopStreaming() {
+  const runId = activeRunId.value
+  if (!runId || cancelling.value) return
+  cancelling.value = true
+  try {
+    const q = chatOwnerKey.value ? `?user_key=${chatOwnerKey.value}` : ''
+    await api.post(`/runs/${runId}/cancel${q}`)
+  } catch {
+    // 即使取消接口失败也立即断开本地 SSE，释放输入框
+  } finally {
+    const turn = activeTurn.value
+    const thread = activeThread.value
+    if (turn && turn.id === runId && turn.status === 'running') {
+      turn.status = 'done'
+      if (!turn.answer && turn.streaming) turn.answer = `${turn.streaming}\n\n（已手动停止生成）`
+      else if (!turn.answer) turn.answer = '已手动停止本次回答。'
+      turn.streaming = ''
+      if (thread) thread.status = 'done'
+    }
+    abortActiveStream()
+    notify('已停止生成')
+  }
+}
+
 function newTask() {
+  abortActiveStream()
   mobilePanel.value = ''
   refPickerOpen.value = false
   draft.value = true
   selectedId.value = ''
   activeTurnId.value = ''
   input.value = ''
+  if (route.query.q || route.query.session) {
+    void router.replace({ path: '/chat', query: mode.value === 'rag' ? { mode: 'rag' } : {} })
+  }
   void nextTick(() => {
     autoResize()
     textareaRef.value?.focus()
@@ -317,24 +411,135 @@ async function loadCourseMeta() {
   }
 }
 
+function openRefPicker(fromAtPos: number | null = null) {
+  refPickerOpen.value = true
+  atTriggerPos.value = fromAtPos
+  refKeyword.value = ''
+  refActiveIndex.value = 0
+  if (!refOptions.value.length) void loadCourseMeta()
+  void nextTick(() => refSearchInputRef.value?.focus())
+}
+
 function toggleRefPicker() {
-  refPickerOpen.value = !refPickerOpen.value
   if (refPickerOpen.value) {
-    refKeyword.value = ''
-    if (!refOptions.value.length) void loadCourseMeta()
+    refPickerOpen.value = false
+    atTriggerPos.value = null
+  } else {
+    openRefPicker(null)
   }
 }
 
 function insertRef(option: RefOption) {
-  const spacer = input.value && !input.value.endsWith(' ') ? ' ' : ''
-  input.value = `${input.value}${spacer}${option.insertText} `
+  const el = textareaRef.value
+  const currentText = input.value
+  let nextText: string
+  let nextCursor: number
+  if (atTriggerPos.value !== null && atTriggerPos.value >= 0 && atTriggerPos.value < currentText.length) {
+    const before = currentText.slice(0, atTriggerPos.value)
+    const after = currentText.slice(atTriggerPos.value + 1)
+    nextText = `${before}${option.insertText} ${after}`
+    nextCursor = before.length + option.insertText.length + 1
+  } else if (el && typeof el.selectionStart === 'number') {
+    const start = el.selectionStart
+    const end = el.selectionEnd ?? start
+    const before = currentText.slice(0, start)
+    const after = currentText.slice(end)
+    const spacer = before && !before.endsWith(' ') ? ' ' : ''
+    nextText = `${before}${spacer}${option.insertText} ${after}`
+    nextCursor = before.length + spacer.length + option.insertText.length + 1
+  } else {
+    const spacer = currentText && !currentText.endsWith(' ') ? ' ' : ''
+    nextText = `${currentText}${spacer}${option.insertText} `
+    nextCursor = nextText.length
+  }
+  input.value = nextText
   refPickerOpen.value = false
-  void nextTick(() => textareaRef.value?.focus())
+  atTriggerPos.value = null
+  void nextTick(() => {
+    if (textareaRef.value) {
+      textareaRef.value.focus()
+      textareaRef.value.setSelectionRange(nextCursor, nextCursor)
+    }
+  })
+}
+
+function onTextareaInput(event: Event) {
+  const el = event.target as HTMLTextAreaElement
+  const pos = el.selectionStart ?? input.value.length
+  if (pos > 0 && input.value[pos - 1] === '@') {
+    const prevChar = pos >= 2 ? input.value[pos - 2] : ''
+    if (!prevChar || /\s/.test(prevChar)) {
+      openRefPicker(pos - 1)
+    }
+  }
+}
+
+function onRefSearchKeydown(event: KeyboardEvent) {
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    refPickerOpen.value = false
+    atTriggerPos.value = null
+    void nextTick(() => textareaRef.value?.focus())
+    return
+  }
+  if (event.key === 'ArrowDown') {
+    event.preventDefault()
+    refActiveIndex.value = Math.min(refActiveIndex.value + 1, Math.max(0, filteredRefs.value.length - 1))
+  } else if (event.key === 'ArrowUp') {
+    event.preventDefault()
+    refActiveIndex.value = Math.max(refActiveIndex.value - 1, 0)
+  } else if (event.key === 'Enter' && filteredRefs.value[refActiveIndex.value]) {
+    event.preventDefault()
+    insertRef(filteredRefs.value[refActiveIndex.value])
+  }
+}
+
+function startRenameSession(thread: ChatThread) {
+  editingSessionId.value = thread.id
+  editingTitle.value = thread.title
+  confirmDeleteSessionId.value = ''
+}
+
+async function saveRenameSession(thread: ChatThread) {
+  const next = editingTitle.value.trim()
+  editingSessionId.value = ''
+  if (!next || next === thread.title) return
+  try {
+    await api.patch(`/chat-sessions/${thread.id}`, {
+      title: next,
+      user_key: chatOwnerKey.value || undefined,
+    })
+    thread.title = next
+    notify('已重命名会话')
+  } catch (error) {
+    notify(error instanceof ApiError ? error.message : '重命名失败')
+  }
+}
+
+async function removeSession(thread: ChatThread) {
+  if (confirmDeleteSessionId.value !== thread.id) {
+    confirmDeleteSessionId.value = thread.id
+    return
+  }
+  confirmDeleteSessionId.value = ''
+  try {
+    const q = chatOwnerKey.value ? `?user_key=${chatOwnerKey.value}` : ''
+    await api.del(`/chat-sessions/${thread.id}${q}`)
+    if (selectedId.value === thread.id) abortActiveStream()
+    threads.value = threads.value.filter((item) => item.id !== thread.id)
+    if (selectedId.value === thread.id) {
+      if (threads.value.length) await openThread(threads.value[0])
+      else newTask()
+    }
+    notify('已删除会话')
+  } catch (error) {
+    notify(error instanceof ApiError ? error.message : '删除会话失败')
+  }
 }
 
 async function loadSavedNotes() {
   try {
-    const q = currentKey.value ? `&user_key=${currentKey.value}` : ''
+    const q = chatOwnerKey.value ? `&user_key=${chatOwnerKey.value}` : ''
     const res = await api.get<{ items: StudyNoteDto[] }>(`/notes?course_id=${COURSE_ID}${q}`)
     savedRunIds.value = new Set(
       (res.items ?? []).map((note) => note.run_id).filter((id): id is string => Boolean(id)),
@@ -353,7 +558,7 @@ async function saveNote(turn: ChatTurn) {
       run_id: turn.id,
       title: turn.question.slice(0, 80),
       content: turn.answer,
-      user_key: currentKey.value || undefined,
+      user_key: chatOwnerKey.value || undefined,
     })
     const next = new Set(savedRunIds.value)
     next.add(turn.id)
@@ -471,21 +676,36 @@ function applyQueryQuestion() {
   })
 }
 
+function onDocumentClick(event: MouseEvent) {
+  if (!refPickerOpen.value) return
+  const target = event.target as Node | null
+  if (refPickerEl.value && target && !refPickerEl.value.contains(target)) {
+    refPickerOpen.value = false
+    atTriggerPos.value = null
+  }
+}
+
 onMounted(() => {
   void loadCourseMeta()
   void loadSavedNotes()
   void loadSessions()
   window.addEventListener('keydown', onKeydown)
+  window.addEventListener('mousedown', onDocumentClick)
 })
 
-onUnmounted(() => window.removeEventListener('keydown', onKeydown))
+onUnmounted(() => {
+  abortActiveStream()
+  window.removeEventListener('keydown', onKeydown)
+  window.removeEventListener('mousedown', onDocumentClick)
+})
 
 watch(
   () => route.query.q,
   () => applyQueryQuestion(),
 )
 
-watch(currentKey, () => {
+watch(chatOwnerKey, () => {
+  abortActiveStream()
   threads.value = []
   selectedId.value = ''
   activeTurnId.value = ''
@@ -541,7 +761,7 @@ async function loadSessions() {
   loadError.value = ''
   const hasIncomingQuery = typeof route.query.q === 'string' && Boolean(route.query.q.trim())
   try {
-    const q = currentKey.value ? `&user_key=${currentKey.value}` : ''
+    const q = chatOwnerKey.value ? `&user_key=${chatOwnerKey.value}` : ''
     const result = await api.get<{ items: SessionSummary[] }>(
       `/chat-sessions?course_id=${COURSE_ID}${q}`,
     )
@@ -561,7 +781,10 @@ async function loadSessions() {
       draft.value = true
       return
     }
-    if (!selectedId.value || threads.value.every((item) => item.id !== selectedId.value)) {
+    const querySession = typeof route.query.session === 'string' ? route.query.session : ''
+    if (querySession && real.some((item) => item.id === querySession)) {
+      selectedId.value = querySession
+    } else if (!selectedId.value || threads.value.every((item) => item.id !== selectedId.value)) {
       selectedId.value = real[0].id
     }
     const target = threads.value.find((item) => item.id === selectedId.value)
@@ -617,13 +840,17 @@ function hydrateTurn(dto: SessionRunDto): ChatTurn {
 }
 
 async function openThread(thread: ChatThread) {
+  abortActiveStream()
   mobilePanel.value = ''
   draft.value = false
   selectedId.value = thread.id
   mode.value = thread.mode
   tab.value = 'plan'
+  if (route.query.session !== thread.id || route.query.q) {
+    void router.replace({ path: '/chat', query: { session: thread.id } })
+  }
   try {
-    const q = currentKey.value ? `?user_key=${currentKey.value}` : ''
+    const q = chatOwnerKey.value ? `?user_key=${chatOwnerKey.value}` : ''
     const result = await api.get<{ items: SessionRunDto[] }>(
       `/chat-sessions/${thread.id}/runs${q}`,
     )
@@ -635,7 +862,18 @@ async function openThread(thread: ChatThread) {
       thread.status = last.status
       activeTurnId.value = last.id
     }
-    scrollToBottom()
+    scrollToBottom(true)
+    // 若刷新页面时最后一轮仍在后台运行，自动续接 SSE 流
+    if (last && last.status === 'running') {
+      streaming.value = true
+      try {
+        await follow(thread, last, last.id, last.lastSeq ?? 0)
+      } catch {
+        // 续接失败保持当前状态
+      } finally {
+        streaming.value = false
+      }
+    }
   } catch {
     notify('这次任务的对话记录没能加载')
   }
@@ -651,7 +889,7 @@ async function ask(text: string) {
       const created = await api.post<{ id: string; title: string }>('/chat-sessions', {
         course_id: COURSE_ID,
         title: text.length > 26 ? `${text.slice(0, 26)}…` : text,
-        user_key: currentKey.value || undefined,
+        user_key: chatOwnerKey.value || undefined,
       })
       thread = reactive<ChatThread>({
         id: created.id,
@@ -696,16 +934,22 @@ async function ask(text: string) {
   activeTurnId.value = turn.id
   input.value = ''
   streaming.value = true
-  scrollToBottom()
+  userScrolledUp.value = false
+  const startedAt = performance.now()
+  scrollToBottom(true)
+  if (route.query.q || route.query.session !== thread.id) {
+    void router.replace({ path: '/chat', query: { session: thread.id } })
+  }
 
   try {
     const accepted = await api.post<{ run_id: string }>(
       `/chat-sessions/${thread.id}/runs`,
-      { message: text, mode: mode.value, user_key: currentKey.value || undefined },
+      { message: text, mode: mode.value, user_key: chatOwnerKey.value || undefined },
     )
     turn.id = accepted.run_id
     activeTurnId.value = accepted.run_id
     await follow(thread, turn, accepted.run_id, 0)
+    turn.elapsedMs = Math.max(1, Math.round(performance.now() - startedAt))
   } catch (error) {
     turn.status = 'failed'
     thread.status = 'failed'
@@ -717,7 +961,11 @@ async function ask(text: string) {
 }
 
 async function follow(thread: ChatThread, turn: ChatTurn, runId: string, afterSeq: number) {
+  abortActiveStream()
   const controller = new AbortController()
+  activeController.value = controller
+  activeRunId.value = runId
+  streaming.value = true
   try {
     await streamRunEvents(
       runId,
@@ -728,11 +976,16 @@ async function follow(thread: ChatThread, turn: ChatTurn, runId: string, afterSe
         if (type === 'token' || type === 'final') scrollToBottom()
         if (type === 'input.required') controller.abort()
       },
-      { afterSeq, signal: controller.signal, userKey: currentKey.value || undefined },
+      { afterSeq, signal: controller.signal, userKey: chatOwnerKey.value || undefined },
     )
   } catch (error) {
     if (error instanceof DOMException && error.name === 'AbortError') return
     throw error
+  } finally {
+    if (activeController.value === controller) {
+      activeController.value = null
+      activeRunId.value = ''
+    }
   }
 }
 
@@ -742,7 +995,7 @@ async function decide(turn: ChatTurn, approved: boolean) {
   if (!thread || !pending || streaming.value) return
   streaming.value = true
   try {
-    const q = currentKey.value ? `?user_key=${currentKey.value}` : ''
+    const q = chatOwnerKey.value ? `?user_key=${chatOwnerKey.value}` : ''
     await api.post(`/runs/${turn.id}/inputs${q}`, {
       input_id: pending.input_id,
       approved,
@@ -804,6 +1057,34 @@ function toArtifact(card: Card, index: number, turn: ChatTurn): Artifact {
   }
 }
 
+const TOOL_LABELS: Record<string, string> = {
+  search_course: '检索课程资料',
+  subnet: 'IPv4 子网计算',
+}
+
+function formatActionDetail(tool: string, rawInput: unknown): string {
+  const inputObj = (rawInput && typeof rawInput === 'object' ? rawInput : {}) as Record<string, unknown>
+  if (tool === 'search_course' && inputObj.query) {
+    return `关键词：${String(inputObj.query).slice(0, 60)}`
+  }
+  if (tool === 'subnet' && inputObj.ip) {
+    return `地址：${inputObj.ip}/${inputObj.prefix ?? 24}`
+  }
+  return ''
+}
+
+function advancePlan(turn: ChatTurn, stepKey: string, markDone = false) {
+  if (!turn.plan.length) return
+  const idx = turn.plan.findIndex((p) => p.id === stepKey)
+  if (idx < 0) return
+  turn.plan = turn.plan.map((item, i) => {
+    if (i < idx) return { ...item, state: 'done' as const }
+    if (i === idx) return { ...item, state: markDone ? ('done' as const) : ('active' as const) }
+    if (markDone && i === idx + 1) return { ...item, state: 'active' as const }
+    return item
+  })
+}
+
 function applyEvent(turn: ChatTurn, type: string, payload: RunEventPayload) {
   switch (type) {
     case 'step_start':
@@ -819,20 +1100,27 @@ function applyEvent(turn: ChatTurn, type: string, payload: RunEventPayload) {
         (item, index) => ({
           id: item.id,
           label: item.goal,
-          state: index === 0 ? 'active' : 'todo',
+          state: index === 0 ? 'done' : index === 1 ? 'active' : 'todo',
         }),
       )
       break
-    case 'action':
+    case 'action': {
+      const rawTool = String(payload.tool ?? 'tool')
+      if (rawTool === 'search_course') advancePlan(turn, 'retrieve')
+      else if (rawTool === 'subnet') advancePlan(turn, 'calculate')
       turn.steps.push({
         id: `s${payload.seq}`,
         kind: 'action',
-        title: String(payload.tool ?? 'tool'),
-        detail: JSON.stringify(payload.input ?? {}).slice(0, 140),
+        title: TOOL_LABELS[rawTool] ?? rawTool,
+        detail: formatActionDetail(rawTool, payload.input),
         status: 'ok',
       })
       break
+    }
     case 'observation': {
+      const rawTool = String(payload.tool ?? '')
+      if (rawTool === 'search_course') advancePlan(turn, 'retrieve', true)
+      else if (rawTool === 'subnet') advancePlan(turn, 'calculate', true)
       const summary = payload.summary
         ? String(payload.summary)
         : payload.error_code
@@ -846,7 +1134,7 @@ function applyEvent(turn: ChatTurn, type: string, payload: RunEventPayload) {
         id: `s${payload.seq}`,
         kind: 'observation',
         title: summary.length > 48 ? `${summary.slice(0, 48)}…` : summary,
-        detail: detail.join(' · ') || String(payload.tool ?? ''),
+        detail: detail.join(' · ') || TOOL_LABELS[rawTool] || rawTool,
         ms: Number(payload.elapsed_ms ?? 0),
         status: payload.status === 'error' ? 'failed' : 'ok',
       })
@@ -884,10 +1172,12 @@ function applyEvent(turn: ChatTurn, type: string, payload: RunEventPayload) {
     case 'run.failed':
       turn.status = 'failed'
       turn.answer = String(payload.message ?? '运行失败，请重试')
+      turn.plan = turn.plan.map((item) => (item.state === 'active' ? { ...item, state: 'todo' as const } : item))
       break
     case 'run.cancelled':
       turn.status = 'done'
-      turn.answer = '已取消本次操作'
+      if (!turn.answer) turn.answer = '已取消本次操作'
+      turn.plan = turn.plan.map((item) => (item.state === 'active' ? { ...item, state: 'todo' as const } : item))
       break
   }
 }
@@ -938,51 +1228,90 @@ function applyEvent(turn: ChatTurn, type: string, payload: RunEventPayload) {
         </div>
         <div v-for="[group, list] in groups" :key="group" class="mb-3">
           <p class="px-2.5 pb-1 text-[9.5px] uppercase tracking-[0.08em] text-muted">{{ group }}</p>
-          <button
+          <div
             v-for="t in list"
             :key="t.id"
-            class="mb-0.5 flex w-full flex-col gap-1 rounded-xl px-2.5 py-2 text-left transition-colors"
+            class="group mb-0.5 rounded-xl px-2.5 py-2 transition-colors"
             :class="
               selectedId === t.id && !draft
                 ? 'bg-surface shadow-[0_1px_2px_rgba(16,24,40,0.05)]'
                 : 'hover:bg-surface/60'
             "
-            @click="openThread(t)"
           >
-            <div class="flex items-center gap-1.5">
-              <span
-                class="h-1.5 w-1.5 shrink-0 rounded-full"
-                :class="
-                  t.status === 'done'
-                    ? 'bg-success'
-                    : t.status === 'waiting_approval'
-                      ? 'bg-warn'
-                      : t.status === 'failed'
-                        ? 'bg-[#E36A6A]'
-                        : 'animate-soft-pulse bg-brand'
-                "
+            <div v-if="editingSessionId === t.id" class="flex items-center gap-1">
+              <input
+                v-model="editingTitle"
+                type="text"
+                class="h-7 min-w-0 flex-1 rounded-lg border border-brand/50 bg-surface px-2 text-[11.5px] text-ink outline-none"
+                @keydown.enter="saveRenameSession(t)"
+                @keydown.escape="editingSessionId = ''"
+                @blur="saveRenameSession(t)"
               />
-              <span
-                class="line-clamp-2 flex-1 text-[12px] leading-[1.45]"
-                :class="selectedId === t.id && !draft ? 'font-medium text-ink' : 'text-subink'"
-              >
-                {{ t.title }}
-              </span>
             </div>
-            <div class="flex items-center gap-1.5 pl-3">
-              <span class="rounded-full bg-tint px-1.5 py-[1px] text-[9px] text-muted">
-                {{ t.mode === 'rag' ? '快速' : '深度' }}
-              </span>
-              <span v-if="t.runCount > 1" class="text-[9px] text-muted">{{ t.runCount }} 轮</span>
-              <span class="text-[9.5px] text-muted">{{ t.createdAt }}</span>
-              <span
-                v-if="t.status === 'waiting_approval'"
-                class="rounded-full bg-warn/12 px-1.5 py-[1px] text-[9px] text-warn"
+            <div v-else class="flex items-start gap-1">
+              <button
+                type="button"
+                class="flex min-w-0 flex-1 flex-col gap-1 text-left"
+                @click="openThread(t)"
               >
-                待审批
-              </span>
+                <div class="flex items-center gap-1.5">
+                  <span
+                    class="h-1.5 w-1.5 shrink-0 rounded-full"
+                    :class="
+                      t.status === 'done'
+                        ? 'bg-success'
+                        : t.status === 'waiting_approval'
+                          ? 'bg-warn'
+                          : t.status === 'failed'
+                            ? 'bg-[#E36A6A]'
+                            : 'animate-soft-pulse bg-brand'
+                    "
+                  />
+                  <span
+                    class="line-clamp-2 flex-1 text-[12px] leading-[1.45]"
+                    :class="selectedId === t.id && !draft ? 'font-medium text-ink' : 'text-subink'"
+                  >
+                    {{ t.title }}
+                  </span>
+                </div>
+                <div class="flex items-center gap-1.5 pl-3">
+                  <span class="rounded-full bg-tint px-1.5 py-[1px] text-[9px] text-muted">
+                    {{ t.mode === 'rag' ? '快速' : '深度' }}
+                  </span>
+                  <span v-if="t.runCount > 1" class="text-[9px] text-muted">{{ t.runCount }} 轮</span>
+                  <span class="text-[9.5px] text-muted">{{ t.createdAt }}</span>
+                  <span
+                    v-if="t.status === 'waiting_approval'"
+                    class="rounded-full bg-warn/12 px-1.5 py-[1px] text-[9px] text-warn"
+                  >
+                    待审批
+                  </span>
+                </div>
+              </button>
+              <div class="flex shrink-0 items-center gap-0.5 opacity-100 transition-opacity sm:opacity-0 sm:group-hover:opacity-100">
+                <button
+                  type="button"
+                  class="grid h-6 w-6 place-items-center rounded-md text-muted hover:bg-tint hover:text-ink"
+                  aria-label="重命名会话"
+                  title="重命名"
+                  @click.stop="startRenameSession(t)"
+                >
+                  <Pencil :size="11" />
+                </button>
+                <button
+                  type="button"
+                  class="grid h-6 place-items-center rounded-md px-1 text-muted hover:bg-warn/10 hover:text-[#E36A6A]"
+                  :class="confirmDeleteSessionId === t.id ? 'bg-warn/10 text-[#E36A6A]' : 'w-6'"
+                  aria-label="删除会话"
+                  :title="confirmDeleteSessionId === t.id ? '再点一次确认删除' : '删除'"
+                  @click.stop="removeSession(t)"
+                >
+                  <span v-if="confirmDeleteSessionId === t.id" class="text-[9.5px]">确认</span>
+                  <Trash2 v-else :size="11" />
+                </button>
+              </div>
             </div>
-          </button>
+          </div>
         </div>
       </div>
 
@@ -1023,6 +1352,7 @@ function applyEvent(turn: ChatTurn, type: string, payload: RunEventPayload) {
           <button
             class="rounded-full px-2.5 py-1 text-[10.5px] transition-colors"
             :class="mode === 'rag' ? 'bg-surface text-ink shadow-sm' : 'text-muted hover:text-subink'"
+            title="快速检索：直接查教材原文快速作答"
             @click="mode = 'rag'"
           >
             快速检索
@@ -1030,6 +1360,7 @@ function applyEvent(turn: ChatTurn, type: string, payload: RunEventPayload) {
           <button
             class="rounded-full px-2.5 py-1 text-[10.5px] transition-colors"
             :class="mode === 'agent' ? 'bg-surface text-ink shadow-sm' : 'text-muted hover:text-subink'"
+            title="深度智能体：支持确定性子网计算器与多步推理"
             @click="mode = 'agent'"
           >
             深度智能体
@@ -1037,7 +1368,11 @@ function applyEvent(turn: ChatTurn, type: string, payload: RunEventPayload) {
         </div>
       </header>
 
-      <div ref="threadScrollRef" class="min-h-0 flex-1 overflow-y-auto px-3.5 py-4 sm:px-5 sm:py-5">
+      <div
+        ref="threadScrollRef"
+        class="relative min-h-0 flex-1 overflow-y-auto px-3.5 py-4 sm:px-5 sm:py-5"
+        @scroll="onThreadScroll"
+      >
         <div v-if="draft || !activeThread" class="mx-auto flex h-full w-full max-w-[720px] flex-col justify-center pb-10">
           <div class="grid h-11 w-11 place-items-center rounded-[13px] bg-brand-soft text-brand">
             <Sparkles :size="20" />
@@ -1099,7 +1434,7 @@ function applyEvent(turn: ChatTurn, type: string, payload: RunEventPayload) {
                 >
                   <span class="flex items-center gap-1.5">
                     <Activity :size="12" />
-                    {{ turn.steps.length }} 步 · {{ turnTotalMs(turn) }}ms · {{ turnToolCount(turn) }} 次工具调用
+                    {{ turn.steps.length }} 步 · {{ formatDuration(turnTotalMs(turn)) }} · {{ turnToolCount(turn) }} 次工具调用
                   </span>
                   <ChevronDown :size="13" :class="['transition-transform', stepsOpenByTurn[turn.id] ? 'rotate-180' : '']" />
                 </button>
@@ -1228,7 +1563,28 @@ function applyEvent(turn: ChatTurn, type: string, payload: RunEventPayload) {
                   </div>
                 </div>
 
-                <div v-if="turn.answer && turn.status === 'done'" class="mt-3.5 flex flex-wrap items-center gap-1.5">
+                <div
+                  v-if="turn.sources.length && turn.status === 'done'"
+                  class="mt-3 flex flex-wrap items-center gap-1.5"
+                >
+                  <span class="flex items-center gap-1 text-[10px] text-muted">
+                    <Quote :size="10" />
+                    参考原文
+                  </span>
+                  <button
+                    v-for="src in turn.sources.slice(0, 4)"
+                    :key="src.id"
+                    type="button"
+                    class="inline-flex max-w-[220px] items-center gap-1 rounded-full border border-line bg-tint-soft px-2.5 py-0.5 text-[10px] text-subink transition-colors hover:border-brand/40 hover:text-brand"
+                    :title="`${src.doc} · ${src.locator}`"
+                    @click.stop="locateSource(src)"
+                  >
+                    <span class="truncate">{{ src.doc }}</span>
+                    <span v-if="src.carriedOver" class="shrink-0 text-[9px] text-muted">沿用</span>
+                  </button>
+                </div>
+
+                <div v-if="turn.answer && turn.status === 'done'" class="mt-3 flex flex-wrap items-center gap-1.5">
                   <button
                     class="pill-btn h-7 border border-line bg-surface px-2.5 text-[10.5px] text-subink hover:border-line-strong disabled:opacity-50"
                     :disabled="savingRunId === turn.id"
@@ -1260,26 +1616,41 @@ function applyEvent(turn: ChatTurn, type: string, payload: RunEventPayload) {
 
       <div class="shrink-0 border-t border-line bg-surface px-3 pb-2.5 pt-2 sm:px-5 sm:py-3">
         <div class="relative mx-auto w-full max-w-[800px]">
+          <button
+            v-if="userScrolledUp && !draft && activeThread"
+            type="button"
+            class="pill-btn absolute -top-11 right-0 z-10 h-7 border border-line bg-surface px-2.5 text-[10.5px] text-subink shadow-md hover:border-brand/40 hover:text-brand"
+            @click="scrollToBottom(true)"
+          >
+            <ArrowDown :size="11" />
+            回到底部
+          </button>
           <div
             v-if="refPickerOpen"
+            ref="refPickerEl"
             class="absolute bottom-full left-0 z-20 mb-2 w-full max-w-[360px] overflow-hidden rounded-2xl border border-line bg-surface shadow-[0_18px_48px_-18px_rgba(16,24,40,0.28)]"
           >
             <div class="flex items-center gap-2 border-b border-line px-3 py-2">
               <Search :size="13" class="text-muted" />
               <input
+                ref="refSearchInputRef"
                 v-model="refKeyword"
                 type="text"
-                placeholder="筛选知识点或课程文档"
+                placeholder="筛选知识点或课程文档（↑↓ 选择，Enter 插入）"
                 class="h-6 min-w-0 flex-1 bg-transparent text-[11.5px] outline-none placeholder:text-muted"
+                @keydown="onRefSearchKeydown"
               />
               <button class="icon-btn h-6 w-6" aria-label="关闭引用选择" @click="refPickerOpen = false">
                 <X :size="13" />
               </button>
             </div>
             <ul v-if="filteredRefs.length" class="max-h-[220px] overflow-y-auto p-1">
-              <li v-for="opt in filteredRefs" :key="`${opt.kind}-${opt.id}`">
+              <li v-for="(opt, idx) in filteredRefs" :key="`${opt.kind}-${opt.id}`">
                 <button
-                  class="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[11.5px] text-subink hover:bg-tint-soft hover:text-ink"
+                  type="button"
+                  class="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[11.5px] transition-colors"
+                  :class="idx === refActiveIndex ? 'bg-tint text-ink' : 'text-subink hover:bg-tint-soft hover:text-ink'"
+                  @mouseenter="refActiveIndex = idx"
                   @click="insertRef(opt)"
                 >
                   <span class="truncate">{{ opt.label }}</span>
@@ -1343,11 +1714,25 @@ function applyEvent(turn: ChatTurn, type: string, payload: RunEventPayload) {
               rows="1"
               :placeholder="draft || !activeThread ? '输入问题，开启新任务' : '继续追问（如：换成 /28 呢？）'"
               class="max-h-[140px] min-h-[28px] min-w-0 flex-1 resize-none bg-transparent py-1 text-[12.5px] leading-relaxed outline-none placeholder:text-muted"
+              @input="onTextareaInput"
               @keydown="onTextareaKeydown"
             />
             <button
+              v-if="streaming"
+              type="button"
+              class="mb-0.5 grid h-[28px] w-[28px] shrink-0 place-items-center rounded-full bg-warn text-white transition-all hover:opacity-90 active:scale-95 disabled:opacity-40"
+              :disabled="cancelling"
+              aria-label="停止生成"
+              title="停止生成"
+              @click="stopStreaming"
+            >
+              <Square :size="11" fill="currentColor" />
+            </button>
+            <button
+              v-else
+              type="button"
               class="mb-0.5 grid h-[28px] w-[28px] shrink-0 place-items-center rounded-full bg-ink text-canvas transition-all hover:opacity-90 active:scale-95 disabled:opacity-30"
-              :disabled="!input.trim() || streaming"
+              :disabled="!input.trim()"
               aria-label="发送问题"
               @click="send"
             >

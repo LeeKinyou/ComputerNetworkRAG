@@ -21,8 +21,7 @@ import { useAuth } from '@/composables/useAuth'
 
 const COURSE_ID = 'course_cn'
 const route = useRoute()
-const { user, authEnabled } = useAuth()
-const isTeacher = computed(() => user.value?.role === 'teacher' || !authEnabled.value)
+const { isTeacher } = useAuth()
 
 interface DocRow {
   id: string
@@ -67,11 +66,18 @@ const chapters = ref<{ id: string; title: string }[]>([])
 const uploadChapterId = ref('')
 const savingChapter = ref(false)
 const selectedId = ref('')
-const chunkList = ref<{ id: string; text: string; topic: string; score: number }[]>([])
+const chunkList = ref<{ id: string; ordinal: number; text: string; topic: string; score: number }[]>([])
+const chunkTotal = ref(0)
+const chunkOffset = ref(0)
+const loadingMoreChunks = ref(false)
+const expandedChunks = ref<Record<string, boolean>>({})
 const citationInfo = ref<DocumentCitations | null>(null)
 const citationsLoading = ref(false)
 // 从问答页「引用原文 → 定位」跳过来时，高亮这一段切片
 const highlightChunk = ref('')
+const highlightMatched = computed(() =>
+  Boolean(highlightChunk.value && chunkList.value.some((c) => c.id === highlightChunk.value)),
+)
 const uploading = ref(false)
 const extractingGraph = ref(false)
 const deleting = ref(false)
@@ -174,14 +180,18 @@ async function loadDocs(silent = false) {
     ])
     chapters.value = chapterList.items
     docList.value = documents.items.map(mapDoc)
-    highlightChunk.value = typeof route.query.chunk === 'string' ? route.query.chunk : ''
-    const queryDoc = typeof route.query.doc === 'string' ? route.query.doc : ''
-    if (queryDoc && docList.value.some((item) => item.id === queryDoc)) {
-      selectedId.value = queryDoc
+    if (!silent) {
+      highlightChunk.value = typeof route.query.chunk === 'string' ? route.query.chunk : ''
+      const queryDoc = typeof route.query.doc === 'string' ? route.query.doc : ''
+      if (queryDoc && docList.value.some((item) => item.id === queryDoc)) {
+        selectedId.value = queryDoc
+      } else if (!selectedId.value || !docList.value.some((item) => item.id === selectedId.value)) {
+        selectedId.value = docList.value[0]?.id ?? ''
+      }
+      notice.value = ''
     } else if (!selectedId.value || !docList.value.some((item) => item.id === selectedId.value)) {
       selectedId.value = docList.value[0]?.id ?? ''
     }
-    if (!silent) notice.value = ''
     syncPolling()
   } catch (error) {
     if (!silent) notice.value = error instanceof ApiError ? error.message : '知识库加载失败'
@@ -190,17 +200,44 @@ async function loadDocs(silent = false) {
   }
 }
 
-async function loadChunks() {
+function selectDoc(docId: string) {
+  if (docId !== selectedId.value) {
+    highlightChunk.value = ''
+    expandedChunks.value = {}
+  }
+  selectedId.value = docId
+}
+
+function toggleChunkExpand(chunkId: string) {
+  expandedChunks.value = {
+    ...expandedChunks.value,
+    [chunkId]: !expandedChunks.value[chunkId],
+  }
+}
+
+async function loadChunks(append = false) {
   if (!selectedId.value) {
     chunkList.value = []
+    chunkTotal.value = 0
+    chunkOffset.value = 0
     return
   }
+  if (append) loadingMoreChunks.value = true
   try {
+    const params = new URLSearchParams({ limit: '50' })
+    if (append) {
+      params.set('offset', String(chunkOffset.value))
+    } else if (highlightChunk.value) {
+      params.set('around_chunk_id', highlightChunk.value)
+    }
     const result = await api.get<{
-      items: { chunk_id: string; section_path: string[]; page: number | null; text: string }[]
-    }>(`/documents/${selectedId.value}/chunks?limit=50`)
-    chunkList.value = result.items.map((chunk) => ({
+      total?: number
+      offset?: number
+      items: { chunk_id: string; ordinal?: number; section_path: string[]; page: number | null; text: string }[]
+    }>(`/documents/${selectedId.value}/chunks?${params.toString()}`)
+    const mapped = (result.items ?? []).map((chunk, idx) => ({
       id: chunk.chunk_id,
+      ordinal: chunk.ordinal ?? (result.offset ?? 0) + idx,
       text: chunk.text,
       topic: chunk.section_path?.length
         ? chunk.section_path[chunk.section_path.length - 1]
@@ -209,10 +246,17 @@ async function loadChunks() {
           : '课程材料',
       score: 1,
     }))
+    chunkList.value = append ? [...chunkList.value, ...mapped] : mapped
+    chunkTotal.value = result.total ?? chunkList.value.length
+    chunkOffset.value = (result.offset ?? 0) + mapped.length
+    if (highlightChunk.value && mapped.some((c) => c.id === highlightChunk.value)) {
+      expandedChunks.value = { ...expandedChunks.value, [highlightChunk.value]: true }
+    }
   } catch {
-    chunkList.value = []
+    if (!append) chunkList.value = []
   } finally {
-    void nextTick(focusChunk)
+    loadingMoreChunks.value = false
+    if (!append) void nextTick(focusChunk)
   }
 }
 
@@ -350,10 +394,7 @@ watch(selectedId, () => {
 })
 
 onMounted(() => {
-  void loadDocs().then(() => {
-    void loadChunks()
-    void loadCitations()
-  })
+  void loadDocs()
 })
 
 onUnmounted(() => {
@@ -472,7 +513,7 @@ onUnmounted(() => {
               :key="doc.id"
               class="grid cursor-pointer grid-cols-1 items-center gap-2 border-b border-line px-4 py-3 transition-colors last:border-b-0 sm:px-5 md:grid-cols-[1fr_76px_44px_44px_48px_62px_78px_16px] md:gap-3"
               :class="selectedId === doc.id ? 'bg-brand-soft/35' : 'hover:bg-tint-soft'"
-              @click="selectedId = doc.id"
+              @click="selectDoc(doc.id)"
             >
               <div class="flex min-w-0 items-center gap-2.5">
                 <span class="grid h-8 w-8 shrink-0 place-items-center rounded-[10px] bg-tint text-muted">
@@ -532,7 +573,7 @@ onUnmounted(() => {
             <Layers :size="13" class="text-muted" />
             <h2 class="text-[11.5px] font-medium">切片预览</h2>
           </div>
-          <button class="text-[9.5px] text-muted hover:text-subink" @click="loadChunks">刷新</button>
+          <button class="text-[9.5px] text-muted hover:text-subink" @click="loadChunks(false)">刷新</button>
         </header>
 
         <div class="border-b border-line px-4 py-3">
@@ -588,16 +629,26 @@ onUnmounted(() => {
 
         <div
           v-if="highlightChunk"
-          class="flex items-center gap-1.5 border-b border-line bg-brand-soft/25 px-4 py-2 text-[9.5px] text-brand"
+          class="flex items-center gap-1.5 border-b border-line px-4 py-2 text-[9.5px]"
+          :class="highlightMatched ? 'bg-brand-soft/25 text-brand' : 'bg-warn/10 text-warn'"
         >
           <CornerDownRight :size="11" />
-          从问答的「引用原文」跳转，已定位并高亮这段切片
+          {{
+            highlightMatched
+              ? '已定位并展开高亮目标原文切片'
+              : '未在当前文档中找到该切片，已展示文档开头段落'
+          }}
         </div>
 
         <div class="min-h-0 flex-1 overflow-y-auto p-3">
-          <div class="mb-2 flex items-center gap-1.5 px-1 text-[9.5px] text-muted">
-            <BookMarked :size="11" />
-            已映射到原文
+          <div class="mb-2 flex items-center justify-between gap-1.5 px-1 text-[9.5px] text-muted">
+            <span class="flex items-center gap-1.5">
+              <BookMarked :size="11" />
+              已映射到原文
+            </span>
+            <span v-if="chunkTotal" class="font-mono">
+              已显示 {{ chunkList.length }} / {{ chunkTotal }} 段
+            </span>
           </div>
           <div v-if="!chunkList.length" class="px-1 py-8 text-center text-[10.5px] text-muted">
             {{ loading ? '正在加载切片…' : '这份文档还没有可预览的分块。' }}
@@ -616,7 +667,7 @@ onUnmounted(() => {
             >
               <div class="flex items-center justify-between gap-2">
                 <span class="truncate rounded-full bg-brand-soft px-1.5 py-0.5 text-[9px] text-brand">
-                  {{ chunk.topic }}
+                  #{{ chunk.ordinal + 1 }} · {{ chunk.topic }}
                 </span>
                 <span
                   v-if="citedChunks[chunk.id]"
@@ -625,9 +676,33 @@ onUnmounted(() => {
                   引用 {{ citedChunks[chunk.id] }}
                 </span>
               </div>
-              <p class="mt-1.5 line-clamp-4 text-[10.5px] leading-[1.65] text-subink">{{ chunk.text }}</p>
-              <p class="mt-1.5 truncate font-mono text-[8.5px] text-muted">{{ chunk.id }}</p>
+              <p
+                class="mt-1.5 whitespace-pre-wrap text-[10.5px] leading-[1.65] text-subink"
+                :class="expandedChunks[chunk.id] ? '' : 'line-clamp-4'"
+              >
+                {{ chunk.text }}
+              </p>
+              <div class="mt-1.5 flex items-center justify-between gap-2">
+                <span class="truncate font-mono text-[8.5px] text-muted">{{ chunk.id }}</span>
+                <button
+                  v-if="chunk.text.length > 140"
+                  type="button"
+                  class="shrink-0 text-[9.5px] text-brand hover:underline"
+                  @click="toggleChunkExpand(chunk.id)"
+                >
+                  {{ expandedChunks[chunk.id] ? '收起' : '展开全文' }}
+                </button>
+              </div>
             </article>
+            <button
+              v-if="chunkOffset < chunkTotal"
+              type="button"
+              class="mt-1 rounded-xl border border-line bg-tint-soft py-2 text-[10.5px] text-subink transition-colors hover:border-line-strong hover:text-ink disabled:opacity-50"
+              :disabled="loadingMoreChunks"
+              @click="loadChunks(true)"
+            >
+              {{ loadingMoreChunks ? '加载中…' : `加载更多分块（剩余 ${chunkTotal - chunkOffset} 段）` }}
+            </button>
           </div>
         </div>
 
@@ -660,7 +735,7 @@ onUnmounted(() => {
         <div class="border-t border-line p-3">
           <button
             class="pill-btn h-8 w-full justify-center border border-line bg-tint-soft text-[10.5px] text-subink hover:border-line-strong"
-            @click="loadChunks"
+            @click="loadChunks(false)"
           >
             <RefreshCw :size="12" />
             重新读取该文档切片

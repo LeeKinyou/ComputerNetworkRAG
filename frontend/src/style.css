@@ -150,11 +150,115 @@ body {
   .answer-md li {
     margin: 2px 0;
   }
-  .answer-md h3 {
-    margin: 12px 0 5px;
-    font-size: 14px;
+  .answer-md h1,
+  .answer-md h2,
+  .answer-md h3,
+  .answer-md h4 {
+    margin: 14px 0 6px;
     font-weight: 600;
     color: var(--color-ink);
+    line-height: 1.4;
+  }
+  .answer-md h1 {
+    font-size: 16px;
+  }
+  .answer-md h2 {
+    font-size: 15px;
+  }
+  .answer-md h3 {
+    font-size: 14px;
+  }
+  .answer-md h4 {
+    font-size: 13px;
+  }
+  .answer-md a {
+    color: var(--color-brand);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+  .answer-md pre {
+    margin: 10px 0;
+    overflow-x: auto;
+    border-radius: 10px;
+    border: 1px solid var(--color-line);
+    background: var(--color-tint-soft);
+    padding: 10px 12px;
+    line-height: 1.55;
+  }
+  .answer-md pre code {
+    background: transparent;
+    padding: 0;
+    border-radius: 0;
+    font-size: 11.5px;
+    color: var(--color-ink);
+  }
+  .answer-table-wrap {
+    margin: 10px 0;
+    overflow-x: auto;
+    border-radius: 10px;
+    border: 1px solid var(--color-line);
+  }
+  .answer-md table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12px;
+    line-height: 1.55;
+  }
+  .answer-md th,
+  .answer-md td {
+    border-bottom: 1px solid var(--color-line);
+    border-right: 1px solid var(--color-line);
+    padding: 6px 10px;
+    text-align: left;
+  }
+  .answer-md th:last-child,
+  .answer-md td:last-child {
+    border-right: none;
+  }
+  .answer-md tr:last-child td {
+    border-bottom: none;
+  }
+  .answer-md th {
+    background: var(--color-tint-soft);
+    font-weight: 600;
+    color: var(--color-ink);
+    white-space: nowrap;
+  }
+  .answer-md .math-inline {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    color: var(--color-ink);
+    padding: 0 2px;
+  }
+  .answer-md .math-block {
+    margin: 10px 0;
+    overflow-x: auto;
+    border-radius: 10px;
+    background: var(--color-tint-soft);
+    padding: 8px 12px;
+    text-align: center;
+    font-family: var(--font-mono);
+    font-size: 12.5px;
+    color: var(--color-ink);
+  }
+  .answer-md .math-frac {
+    display: inline-flex;
+    flex-direction: column;
+    align-items: center;
+    vertical-align: middle;
+    margin: 0 2px;
+    font-size: 11px;
+    line-height: 1.15;
+  }
+  .answer-md .math-frac .math-num {
+    border-bottom: 1px solid currentColor;
+    padding: 0 3px 1px;
+  }
+  .answer-md .math-frac .math-den {
+    padding: 1px 3px 0;
+  }
+  .answer-md .math-text {
+    font-family: var(--font-sans);
   }
 }
 
@@ -214,7 +318,8 @@ body {
 @supports (-webkit-touch-callout: none) {
   @media (max-width: 1023px) {
     input:not([type='checkbox']):not([type='radio']),
-    textarea {
+    textarea,
+    select {
       font-size: 16px;
     }
   }
