@@ -290,3 +290,27 @@ async def test_graph_exception_is_converted_to_failed_run(monkeypatch):
         steps = await steps_of(factory, "r1")
         assert steps[-1].type == "run.failed"
         assert steps[-1].payload["error_code"] == "AGENT_FAILED"
+
+
+async def test_extract_ip_prefix_ignores_http2_and_bare_ip_without_subnet_context():
+    prev = {"ip": "192.168.10.137", "question": "计算 192.168.10.137/27"}
+    assert agent._extract_ip_prefix("HTTP/2 相比 HTTP/1.1 有什么优势？", prev) is None
+    assert agent._extract_ip_prefix("为什么 127.0.0.1 是回环地址？", prev) is None
+    assert agent._extract_ip_prefix("换成 /28 呢？", prev) == ("192.168.10.137", 28)
+    assert agent._extract_ip_prefix("192.168.10.137 的子网掩码是多少", None) == ("192.168.10.137", 24)
+
+
+async def test_calculate_node_supports_p2p_31_and_host_32(monkeypatch):
+    async with agent_harness(
+        monkeypatch,
+        [("r31", "计算 10.0.0.1/31", "agent"), ("r32", "计算 10.0.0.1/32", "agent")],
+    ) as factory:
+        await agent.execute_run("r31")
+        await agent.execute_run("r32")
+        async with factory() as session:
+            r31 = await session.get(Run, "r31")
+            r32 = await session.get(Run, "r32")
+            assert r31.cards and r31.cards[0]["data"]["address_policy"] == "point_to_point"
+            assert r31.cards[0]["data"]["usable_host_count"] == 2
+            assert r32.cards and r32.cards[0]["data"]["address_policy"] == "host_route"
+            assert r32.cards[0]["data"]["usable_host_count"] == 1

@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import re
 import time
 from typing import Any, TypedDict
@@ -21,6 +22,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 from sqlalchemy import select, update
 
+from app.auth import accounts as auth_accounts
 from app.config import settings
 from app.db import session_scope
 from app.models import ChatSession, Message, Run, RunStep
@@ -29,9 +31,15 @@ from app.retrieval import retriever
 from app.tools import subnet
 from app.util import new_id
 
+logger = logging.getLogger("cnrag.agent")
+
 IP_RE = re.compile(r"(\d{1,3}(?:\.\d{1,3}){3})(?:\s*/\s*(\d{1,2}))?")
-PREFIX_ONLY_RE = re.compile(r"(?:^|[^\d.])/\s*(\d{1,2})(?!\d)")
+# 仅匹配独立前缀（如“换成 /28 呢”），前面不能紧贴字母/数字/点，避免把 HTTP/2、HTTP/3 误判为 /2 子网
+PREFIX_ONLY_RE = re.compile(r"(?:^|[^A-Za-z0-9.])/\s*(\d{1,2})(?!\d)")
+SUBNET_CONTEXT_RE = re.compile(r"(子网|掩码|网段|主机数|广播|网络地址|可用主机|cidr|前缀|划分子网)", re.IGNORECASE)
 WRITE_INTENT_RE = re.compile(r"(重建.{0,8}索引|重新索引|导入文档|发布索引|批量导入|删除文档|覆盖索引)")
+CONCEPT_QUERY_RE = re.compile(r"(什么意思|是什么|原理|区别|为什么|如何理解|解释一下|概念|作用)")
+IMPERATIVE_WRITE_RE = re.compile(r"(帮我|请|执行|立即|马上|开始|把.{0,12}入库)")
 
 TERMINAL = {"completed", "failed", "cancelled", "partial"}
 
@@ -42,6 +50,8 @@ class TutorState(TypedDict, total=False):
     course_id: str
     question: str
     mode: str
+    allow_approval: bool
+    write_denied: bool
     profile: dict
     needs_approval: bool
     plan: list[dict]
@@ -88,9 +98,21 @@ def _extract_ip_prefix(question: str, previous: dict | None = None) -> tuple[str
     """从当前问题提取 IPv4 与前缀；追问只改前缀（如“换成 /28 呢”）时沿用上一轮 IP。"""
     match = IP_RE.search(question)
     if match:
-        return match.group(1), int(match.group(2)) if match.group(2) else 24
+        ip_str = match.group(1)
+        if match.group(2) is not None:
+            prefix = int(match.group(2))
+            if ip_str == "0.0.0.0" and prefix == 0 and not SUBNET_CONTEXT_RE.search(question):
+                return None
+            return ip_str, prefix
+        # 裸 IP（如 127.0.0.1 / 8.8.8.8）只有在明确问子网/掩码/网段计算时才按 /24 补全
+        if SUBNET_CONTEXT_RE.search(question):
+            return ip_str, 24
+        return None
     prefix_match = PREFIX_ONLY_RE.search(question)
     if not prefix_match or not previous:
+        return None
+    prefix = int(prefix_match.group(1))
+    if not (8 <= prefix <= 32):
         return None
     prev_ip = str(previous.get("ip") or "")
     if not prev_ip:
@@ -99,7 +121,7 @@ def _extract_ip_prefix(question: str, previous: dict | None = None) -> tuple[str
             prev_ip = prev_match.group(1)
     if not prev_ip:
         return None
-    return prev_ip, int(prefix_match.group(1))
+    return prev_ip, prefix
 
 
 def _plan(
@@ -124,7 +146,12 @@ def _plan(
 async def analyze_node(state: TutorState) -> dict:
     question = state["question"]
     mode = "rag" if str(state.get("mode") or "") == "rag" else "agent"
-    needs_approval = bool(WRITE_INTENT_RE.search(question))
+    raw_write = bool(WRITE_INTENT_RE.search(question)) and not (
+        CONCEPT_QUERY_RE.search(question) and not IMPERATIVE_WRITE_RE.search(question)
+    )
+    allow_approval = bool(state.get("allow_approval", True))
+    needs_approval = raw_write and allow_approval
+    write_denied = raw_write and not allow_approval
     plan = _plan(question, needs_approval, mode, state.get("previous"))
     profile = state.get("profile") or {}
     profile_note = (
@@ -150,7 +177,7 @@ async def analyze_node(state: TutorState) -> dict:
         "plan",
         {"items": [{"id": item["key"], "goal": item["goal"], "status": "pending"} for item in plan]},
     )
-    return {"needs_approval": needs_approval, "plan": plan}
+    return {"needs_approval": needs_approval, "write_denied": write_denied, "plan": plan}
 
 
 async def retrieve_node(state: TutorState) -> dict:
@@ -165,15 +192,18 @@ async def retrieve_node(state: TutorState) -> dict:
             await retriever.refresh(session)
     profile = state.get("profile") or {}
     boost_chapters = set(profile.get("weak_chapters") or [])
-    evidence = retriever.search(
-        state["question"], top_k=4, boost_chapters=boost_chapters or None
+    evidence = await asyncio.to_thread(
+        retriever.search,
+        state["question"],
+        top_k=4,
+        boost_chapters=boost_chapters or None,
     )
 
-    # 追问兜底：本次检索没覆盖到的上一轮引用补进来（最多 2 条），
-    # 让「那它的缺点呢？」这类省略主语的追问也能带上原文。
+    # 追问兜底：仅当本轮新鲜命中不足 2 条（通常是省略主语的短追问）时，沿用上一轮引用最多 2 条，
+    # 避免用户在同会话切换新话题时被上一轮无关切片污染。
     previous = state.get("previous") or {}
     carried = 0
-    if previous.get("citations"):
+    if len(evidence) < 2 and previous.get("citations"):
         seen = {(item.get("document_id"), item.get("chunk_id")) for item in evidence}
         for item in previous["citations"]:
             key = (item.get("document_id"), item.get("chunk_id"))
@@ -210,12 +240,13 @@ async def calculate_node(state: TutorState) -> dict:
     if not extracted:
         return {"cards": []}
     ip, prefix = extracted
+    policy = "point_to_point" if prefix == 31 else ("host_route" if prefix == 32 else "traditional_lan")
     await emit(
         state["run_id"],
         "action",
-        {"tool": "subnet", "input": {"ip": ip, "prefix": prefix, "address_policy": "traditional_lan"}},
+        {"tool": "subnet", "input": {"ip": ip, "prefix": prefix, "address_policy": policy}},
     )
-    result = subnet(ip, prefix, "traditional_lan")
+    result = subnet(ip, prefix, policy)
     elapsed = result.elapsed_ms
     if result.status != "ok":
         await emit(
@@ -320,10 +351,17 @@ async def compose_node(state: TutorState) -> dict:
     answer = "\n\n".join(parts)
     approval = state.get("approval")
     if approval == "approved":
+        async with session_scope() as session:
+            await retriever.refresh(session)
+        chunk_count = len(getattr(retriever, "_records", []))
+        suffix = f"，已重新加载课程检索索引（共 {chunk_count} 个切片）" if chunk_count else "，已重新加载课程检索索引"
+        answer = f"已按你的确认执行索引重建{suffix}。\n\n" + answer
+    elif state.get("write_denied"):
         answer = (
-            "已按你的确认执行索引重建（演示环境只记录审批结果，不实际改写课程索引）。\n\n" + answer
+            "课程索引重建、文档导入或删除属于教师管理操作，当前学生账号无权执行；如需更新课件请联系任课教师。\n\n"
+            + answer
         )
-    if settings.llm_ready:
+    if settings.llm_ready and approval != "approved":
         answer = await _polish_with_model(
             question, evidence, answer, state.get("profile") or {}, state.get("previous") or {}
         )
@@ -365,7 +403,8 @@ async def _polish_with_model(
         response = await model.ainvoke(prompt)
         text = response.content if isinstance(response.content, str) else fallback
         return text.strip() or fallback
-    except Exception:
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("模型润色失败，已回退模板回答：%s: %s", type(exc).__name__, exc)
         return fallback
 
 
@@ -468,19 +507,23 @@ async def execute_run(run_id: str, resume: dict | None = None) -> None:
 
         config = {"configurable": {"thread_id": run_id}}
         if resume is not None:
-            await emit(run_id, "resumed", {"decision": resume})
             await agent_graph.ainvoke(Command(resume=resume), config=config)
         else:
             async with session_scope() as session:
                 run = await session.get(Run, run_id)
                 if run is None:
                     return
+                allow_approval = True
+                if settings.auth_enabled:
+                    entry = auth_accounts().get(run.user_key or "")
+                    allow_approval = bool(entry and entry[0] == "teacher")
                 payload: dict[str, Any] = {
                     "run_id": run.id,
                     "session_id": run.session_id,
                     "course_id": run.course_id,
                     "question": run.question,
                     "mode": run.mode,
+                    "allow_approval": allow_approval,
                 }
                 payload["profile"] = await build_profile(
                     session, run.user_key or "demo_user", run.course_id

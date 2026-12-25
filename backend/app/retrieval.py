@@ -47,7 +47,7 @@ def tokenize(text: str) -> list[str]:
     lowered = text.lower()
     # 先把地址与带分隔符的编号整体收进来，再做中文分词
     tokens: list[str] = STRUCTURED_TERM_RE.findall(lowered)
-    for raw in jieba.lcut(lowered):
+    for raw in jieba.lcut_for_search(lowered):
         term = raw.strip()
         if not term:
             continue
@@ -129,9 +129,10 @@ class Retriever:
     async def refresh(self, session: AsyncSession) -> None:
         rows = (
             await session.execute(
-                select(Chunk, Document).join(Document, Chunk.document_id == Document.id).where(
-                    Document.status == "ready"
-                )
+                select(Chunk, Document)
+                .join(Document, Chunk.document_id == Document.id)
+                .where(Document.status == "ready")
+                .order_by(Chunk.document_id, Chunk.ordinal)
             )
         ).all()
         records: list[ChunkRecord] = []
@@ -203,22 +204,35 @@ class Retriever:
         if not candidates:
             return []
 
+        query_tokens = tokenize(query)
+        query_token_set = set(query_tokens)
         bm25_ranks: list[tuple[int, float]] = []
-        if self._bm25 is not None:
-            scores = self._bm25.get_scores(tokenize(query))
+        if self._bm25 is not None and query_tokens:
+            scores = self._bm25.get_scores(query_tokens)
+            small_corpus = len(self._records) <= 2
             for index, record in candidates:
-                bm25_ranks.append((index, float(scores[index])))
+                score = float(scores[index])
+                # 零分不入列；仅在 1~2 条文档的极小语料（BM25Okapi IDF 可能退化为 0）时允许精确词命中
+                if score > 0:
+                    bm25_ranks.append((index, score))
+                elif small_corpus and (query_token_set & set(record.tokens)):
+                    bm25_ranks.append((index, 0.001))
         bm25_sorted = sorted(bm25_ranks, key=lambda item: (-item[1], item[0]))[:pool]
         bm25_order = {index: rank for rank, (index, _) in enumerate(bm25_sorted, start=1)}
 
         query_vec = self._query_vector(query)
+        min_vec_sim = 0.25 if self._vector_mode == "remote" else 0.15
         vector_scores: list[tuple[int, float]] = []
         if query_vec:
-            vector_scores = [
-                (index, cosine(query_vec, record.vector)) for index, record in candidates
-            ]
+            for index, record in candidates:
+                sim = cosine(query_vec, record.vector)
+                if sim >= min_vec_sim:
+                    vector_scores.append((index, sim))
         vector_sorted = sorted(vector_scores, key=lambda item: (-item[1], item[0]))[:pool]
         vector_order = {index: rank for rank, (index, _) in enumerate(vector_sorted, start=1)}
+
+        if not bm25_order and not vector_order:
+            return []
 
         fused: dict[int, float] = {}
         for index, rank in bm25_order.items():
@@ -261,7 +275,7 @@ class Retriever:
             neighbors = []
             for offset in range(-neighbor_count, neighbor_count + 1):
                 pos = index + offset
-                if 0 <= pos < len(self._records):
+                if 0 <= pos < len(self._records) and self._records[pos].document_id == record.document_id:
                     neighbors.append(
                         {
                             "chunk_id": self._records[pos].chunk_id,

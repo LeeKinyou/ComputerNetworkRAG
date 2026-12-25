@@ -265,3 +265,27 @@ async def test_query_embedding_failure_degrades_to_bm25_only(monkeypatch):
         results = retriever.search("IPv4 地址", top_k=1)
         assert results[0]["channels"] == ["bm25"]
         assert retriever._query_warned is True
+
+
+async def test_search_filters_zero_score_unrelated_queries_and_read_source_stays_in_doc():
+    async with memory_db() as factory:
+        async with factory() as session:
+            session.add_all([doc("d1", title="网络层讲义"), doc("d2", title="其他文档")])
+            session.add_all(
+                [
+                    chunk("c1", "d1", "IPv4 子网划分依赖掩码按位与计算网络地址。", ordinal=0),
+                    chunk("c2", "d2", "这是第二份独立文档的首段内容。", ordinal=0),
+                ]
+            )
+            await session.commit()
+
+        retriever = Retriever()
+        async with factory() as session:
+            await retriever.refresh(session)
+
+        # 完全无关的问题不应返回零分的 IPv4 切片
+        assert retriever.search("今天天气预报下雨吗", top_k=4) == []
+        # read_source 不应跨文档把 d2 的切片拼成 d1 的邻居
+        src = retriever.read_source("c1", neighbor_count=1)
+        assert src is not None
+        assert [n["chunk_id"] for n in src["neighbors"]] == ["c1"]
