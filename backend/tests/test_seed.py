@@ -50,3 +50,39 @@ async def test_seed_if_empty_is_idempotent(monkeypatch):
                 await session.scalar(select(func.count(Question.id))),
             )
         assert second == first
+
+
+async def test_seed_users_syncs_auth_accounts_and_skips_demo_in_prod(monkeypatch):
+    from app.config import settings
+    from app.models import User
+
+    monkeypatch.setattr(settings, "app_env", "prod")
+    monkeypatch.setattr(settings, "auth_enabled", True)
+    monkeypatch.setattr(
+        settings,
+        "auth_accounts",
+        "prof_wang:teacher:secret1;stu_chen:student:secret2",
+    )
+
+    async with memory_db(foreign_keys=True) as factory:
+        monkeypatch.setattr("app.seed.SessionFactory", factory)
+        await seed_if_empty()
+
+        async with factory() as session:
+            keys = set((await session.execute(select(User.user_key))).scalars().all())
+            assert "prof_wang" in keys
+            assert "stu_chen" in keys
+            assert "stu_lin" not in keys
+            assert "stu_zhao" not in keys
+
+
+def test_seed_questions_match_their_concept_chapters():
+    concept_chapter = {cid: chapter_id for cid, chapter_id, _, _ in CONCEPTS}
+    for q in QUESTIONS:
+        cid = q.get("concept_id")
+        if cid and cid in concept_chapter:
+            assert q["chapter_id"] == concept_chapter[cid], (
+                f"题目 {q['id']} 挂载章节 {q['chapter_id']} 与知识点 {cid} 所属章节 {concept_chapter[cid]} 不一致"
+            )
+
+

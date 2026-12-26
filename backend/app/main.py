@@ -19,12 +19,14 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+from sqlalchemy import update
 
 from app import agent
 from app.api import router
-from app.auth import current_account
+from app.auth import current_account, set_session_cookie, should_renew_cookie
 from app.config import STATIC_DIR, settings
 from app.db import SessionFactory, init_db, shutdown_db
+from app.models import Document, Run, Submission
 from app.retrieval import retriever
 
 logging.basicConfig(
@@ -34,10 +36,42 @@ logging.basicConfig(
 logger = logging.getLogger("cnrag")
 
 
+async def recover_stale_tasks() -> None:
+    """服务重启时回收上次进程遗留的 extracting/running/grading 僵尸状态。"""
+    async with SessionFactory() as session:
+        doc_res = await session.execute(
+            update(Document)
+            .where(Document.graph_status == "extracting")
+            .values(
+                graph_status="failed",
+                graph_error="服务重启中断了上次图谱抽取，请点击重新抽取",
+            )
+        )
+        run_res = await session.execute(
+            update(Run)
+            .where(Run.status == "running")
+            .values(status="failed", error_code="INTERRUPTED")
+        )
+        sub_res = await session.execute(
+            update(Submission)
+            .where(Submission.status == "grading")
+            .values(status="failed", error_code="INTERRUPTED")
+        )
+        await session.commit()
+        if doc_res.rowcount or run_res.rowcount or sub_res.rowcount:
+            logger.warning(
+                "recovered stale tasks: docs=%s runs=%s submissions=%s",
+                doc_res.rowcount,
+                run_res.rowcount,
+                sub_res.rowcount,
+            )
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     logger.info("starting: db=%s llm_ready=%s", settings.db_backend, settings.llm_ready)
     await init_db()
+    await recover_stale_tasks()
     async with SessionFactory() as session:
         await retriever.refresh(session)
     logger.info(
@@ -148,48 +182,14 @@ AUTH_PUBLIC_PATHS = {
 }
 
 
-@app.exception_handler(RequestValidationError)
-async def validation_error_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
-    """把 FastAPI/Pydantic 422 统一转成可读中文提示，避免前端只显示「请求失败（422）」。"""
-    parts: list[str] = []
-    for err in exc.errors()[:3]:
-        loc = ".".join(str(seg) for seg in err.get("loc", ()) if seg not in {"body", "query", "path"})
-        err_type = str(err.get("type") or "")
-        ctx = err.get("ctx") or {}
-        if "too_long" in err_type or "max_length" in err_type:
-            detail = f"超出最大长度（最多 {ctx.get('max_length', '')} 字符）"
-        elif "too_short" in err_type or "min_length" in err_type:
-            detail = "内容不能为空或过短"
-        elif "less_than_equal" in err_type:
-            detail = f"不能大于 {ctx.get('le', '')}"
-        elif "greater_than_equal" in err_type:
-            detail = f"不能小于 {ctx.get('ge', '')}"
-        elif "int_parsing" in err_type:
-            detail = "需要填写整数"
-        elif "missing" in err_type:
-            detail = "为必填项"
-        else:
-            detail = str(err.get("msg") or "格式不正确")
-        parts.append(f"{loc}：{detail}" if loc else detail)
-    message = "参数校验未通过：" + "；".join(parts) if parts else "提交的参数格式不正确，请检查后重试"
-    return JSONResponse(
-        status_code=422,
-        content={
-            "error": {
-                "code": "VALIDATION_ERROR",
-                "message": message,
-                "request_id": request.headers.get("x-request-id", ""),
-            }
-        },
-    )
-
-
 @app.middleware("http")
 async def auth_middleware(request: Request, call_next):
     if not settings.auth_enabled:
         return await call_next(request)
     path = request.url.path
-    if not path.startswith("/api/") or path in AUTH_PUBLIC_PATHS:
+    # 学生作答照片 /media/uploads/ 同样纳入登录保护，防止未登录匿名枚举
+    protected_media = path.startswith("/media/uploads/")
+    if not protected_media and (not path.startswith("/api/") or path in AUTH_PUBLIC_PATHS):
         return await call_next(request)
     account = current_account(request)
     if account is None:
@@ -198,14 +198,18 @@ async def auth_middleware(request: Request, call_next):
             content={"error": {"code": "UNAUTHORIZED", "message": "请先登录"}},
         )
     # 学生不得借 query 参数读别人的数据；教师可指定 student 的 user_key
-    if account.role != "teacher":
+    if not protected_media and account.role != "teacher":
         requested = request.query_params.get("user_key")
         if requested and requested != account.user_key:
             return JSONResponse(
                 status_code=403,
                 content={"error": {"code": "FORBIDDEN", "message": "只能访问自己的数据"}},
             )
-    return await call_next(request)
+    response = await call_next(request)
+    # 滑动续期：距离过期不足一半 TTL 时自动签发新会话 cookie
+    if not protected_media and should_renew_cookie(request):
+        set_session_cookie(response, account)
+    return response
 
 
 app.include_router(router)

@@ -13,7 +13,7 @@ from app.models import Base
 
 
 def enable_sqlite_foreign_keys(engine: AsyncEngine) -> None:
-    """SQLite 默认关闭外键约束，开启后 `ondelete="CASCADE"` 才会真正生效。"""
+    """SQLite 默认关闭外键约束且采用回滚日志，开启外键与 WAL 降低并发读写锁冲突。"""
     if engine.dialect.name != "sqlite":
         return
 
@@ -21,6 +21,8 @@ def enable_sqlite_foreign_keys(engine: AsyncEngine) -> None:
     def _set_sqlite_pragma(dbapi_connection, _connection_record) -> None:
         cursor = dbapi_connection.cursor()
         cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.execute("PRAGMA journal_mode=WAL")
+        cursor.execute("PRAGMA synchronous=NORMAL")
         cursor.close()
 
 
@@ -39,16 +41,17 @@ def _database_url() -> str:
 
 settings.ensure_runtime()
 
-engine = create_async_engine(
-    _database_url(),
-    echo=False,
-    pool_pre_ping=True,
-    connect_args=(
-        {"timeout": settings.db_sqlite_busy_timeout_ms / 1000}
-        if settings.db_backend.lower() == "sqlite"
-        else {}
-    ),
-)
+_is_sqlite = settings.db_backend.lower() == "sqlite"
+_engine_kwargs: dict = {
+    "echo": False,
+    "pool_pre_ping": True,
+    "connect_args": {"timeout": settings.db_sqlite_busy_timeout_ms / 1000} if _is_sqlite else {},
+}
+if not _is_sqlite:
+    _engine_kwargs["pool_size"] = max(1, settings.db_postgres_pool_size)
+    _engine_kwargs["max_overflow"] = max(0, settings.db_postgres_max_overflow)
+
+engine = create_async_engine(_database_url(), **_engine_kwargs)
 enable_sqlite_foreign_keys(engine)
 
 SessionFactory = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)

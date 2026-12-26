@@ -201,3 +201,37 @@ async def test_grade_item_vision_only_and_failure_falls_back_to_pending(monkeypa
     assert result["verdict"] == "pending"
     assert result["needs_review"] is True
     assert "待教师复核" in result["feedback"]
+
+
+async def test_grade_item_short_circuits_blank_answer_without_calling_llm(monkeypatch):
+    monkeypatch.setattr(settings, "llm_api_key", "fake-key")
+    called = False
+
+    async def should_not_call(*_args, **_kwargs) -> str:
+        nonlocal called
+        called = True
+        return "{}"
+
+    monkeypatch.setattr(grader, "_call_llm", should_not_call)
+    result = await grader.grade_item(SHORT_ITEM, "   ", [])
+    assert called is False
+    assert result["score"] == 0
+    assert result["verdict"] == "wrong"
+
+
+def test_assignment_import_merges_rubric_when_points_exceed_score():
+    from app.assignment_import import parse_assignment_text
+
+    text = (
+        "# 小测\n\n"
+        "### 题目 1 | 简答 | 2 分\n"
+        "简述 DNS 解析流程。\n"
+        "参考答案: 递归加迭代。\n"
+        "评分要点: 要点A; 要点B; 要点C; 要点D\n"
+    )
+    parsed = parse_assignment_text(text)
+    rubric = parsed["items"][0]["rubric"]
+    assert len(rubric) == 2
+    assert sum(p["score"] for p in rubric) == 2
+    assert any("合并" in w["message"] for w in parsed["warnings"])
+

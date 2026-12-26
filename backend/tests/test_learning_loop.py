@@ -233,3 +233,89 @@ async def test_graded_assignment_feeds_profile_and_stats(monkeypatch):
         trend30 = (await client.get("/api/v2/learning/trend", params={"user_key": "demo_user", "days": 30})).json()
         assert len(trend30["items"]) == 30
         assert trend30["last_week"]["days"] <= 7
+
+
+async def test_wrongbook_returns_options_explanation_and_solved_items():
+    from datetime import timedelta
+    from app.models import Attempt, SubnetDrillAttempt, User
+    from app.util import utcnow
+
+    async with api_harness() as (client, factory):
+        await seed_course(factory)
+        now = utcnow()
+        async with factory() as session:
+            session.add_all(
+                [
+                    User(user_key="teacher", display_name="教师", role="teacher", note=""),
+                    User(user_key="stu_drill", display_name="仅子网学生", role="student", note=""),
+                    Attempt(
+                        id="w1",
+                        course_id=COURSE_ID,
+                        question_id="q_arp",
+                        user_key="demo_user",
+                        chapter_id="ch2",
+                        answer="A",
+                        is_correct=False,
+                        created_at=now - timedelta(hours=3),
+                    ),
+                    Attempt(
+                        id="w2",
+                        course_id=COURSE_ID,
+                        question_id="q_tcp",
+                        user_key="demo_user",
+                        chapter_id="ch2",
+                        answer="B",
+                        is_correct=False,
+                        created_at=now - timedelta(hours=2),
+                    ),
+                    Attempt(
+                        id="w3",
+                        course_id=COURSE_ID,
+                        question_id="q_tcp",
+                        user_key="demo_user",
+                        chapter_id="ch2",
+                        answer="A",
+                        is_correct=True,
+                        created_at=now - timedelta(hours=1),
+                    ),
+                    # 教师自己的测试记录不应混入学生名单
+                    Attempt(
+                        id="wt",
+                        course_id=COURSE_ID,
+                        question_id="q_arp",
+                        user_key="teacher",
+                        chapter_id="ch2",
+                        answer="A",
+                        is_correct=True,
+                        created_at=now,
+                    ),
+                    # 仅做过子网计算训练的学生也应出现在 /analytics/students 中
+                    SubnetDrillAttempt(
+                        id="d1",
+                        course_id=COURSE_ID,
+                        user_key="stu_drill",
+                        ip="192.168.10.137",
+                        prefix=27,
+                        is_correct=True,
+                        error_type=None,
+                        created_at=now,
+                    ),
+                ]
+            )
+            await session.commit()
+
+        wb = (await client.get("/api/v2/practice/wrongbook", params={"user_key": "demo_user"})).json()
+        assert wb["unresolved"] == 1
+        assert wb["solved"] == 1
+        assert wb["items"][0]["question_id"] == "q_arp"
+        assert wb["items"][0]["last_answer"] == "A"
+        assert wb["items"][0]["expected"] == "B"
+        assert isinstance(wb["items"][0]["options"], list)
+        assert wb["solved_items"][0]["question_id"] == "q_tcp"
+
+        students = (await client.get("/api/v2/analytics/students")).json()
+        keys = {row["user_key"] for row in students["items"]}
+        assert "teacher" not in keys
+        assert "stu_drill" in keys
+        assert "demo_user" in keys
+

@@ -326,6 +326,9 @@ async def test_learning_trend_splits_this_week_and_last_week(api):
     assert len(data["items"]) == 14
     assert data["this_week"] == {"attempts": 2, "correct": 1, "rate": 50, "days": 2}
     assert data["last_week"] == {"attempts": 2, "correct": 2, "rate": 100, "days": 2}
+    from app.config import settings
+    from app.util import local_today
+
     assert data["rate_delta"] == -50
     assert data["attempt_delta"] == 0
-    assert data["items"][-1]["date"] == now.date().isoformat()
+    assert data["items"][-1]["date"] == local_today(settings.app_timezone).isoformat()

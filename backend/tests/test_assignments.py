@@ -392,3 +392,70 @@ async def test_detail_stats_counts_needs_review(no_llm):
         graded = (await client.get(f"/api/v2/assignments/{created['id']}")).json()
         assert graded["stats"]["needs_review"] >= 1
 
+
+async def test_draft_items_editable_and_teacher_graded_blocks_overwrite(no_llm, auth_on):
+    async with api_harness() as (client, factory):
+        await seed_course(factory)
+        await login(client, "teacher", "teach-pass")
+        created = await create_assignment(client, status="draft")
+
+        # 草稿态允许修改题目与分值
+        new_items = [
+            {
+                "type": "short",
+                "stem": "UDP 的主要特点是什么？",
+                "reference": "无连接、尽最大努力交付、首部开销小。",
+                "rubric": [
+                    {"text": "无连接", "score": 8},
+                    {"text": "首部开销小", "score": 7},
+                ],
+                "score": 15,
+                "concept_id": "c_tcp",
+            }
+        ]
+        patched = await client.patch(
+            f"/api/v2/assignments/{created['id']}",
+            json={"status": "published", "items": new_items},
+        )
+        assert patched.status_code == 200
+        assert patched.json()["item_count"] == 1
+        assert patched.json()["total_score"] == 15
+
+        detail = (await client.get(f"/api/v2/assignments/{created['id']}")).json()
+        item_id = detail["items"][0]["id"]
+
+        # 学生提交作业
+        await login(client, "demo_user", "demo-pass")
+        sub = await client.post(
+            f"/api/v2/assignments/{created['id']}/submissions",
+            json={"items": [{"item_id": item_id, "answer": "UDP 是无连接的，首部开销小。"}]},
+        )
+        assert sub.status_code == 201
+        sub_id = sub.json()["submission_id"]
+
+        # 教师人工改分，并验证已有提交后不允许改题目
+        await login(client, "teacher", "teach-pass")
+        cannot_edit = await client.patch(
+            f"/api/v2/assignments/{created['id']}",
+            json={"items": new_items},
+        )
+        assert cannot_edit.status_code == 400
+        assert cannot_edit.json()["error"]["code"] == "ASSIGNMENT_HAS_SUBMISSIONS"
+
+        manual = await client.patch(
+            f"/api/v2/submissions/{sub_id}/items/{item_id}",
+            json={"score": 14, "feedback": "表述清晰"},
+        )
+        assert manual.status_code == 200
+        assert manual.json()["source"] == "teacher"
+
+        # 教师已人工批改后，学生再次提交不得覆盖成绩
+        await login(client, "demo_user", "demo-pass")
+        blocked = await client.post(
+            f"/api/v2/assignments/{created['id']}/submissions",
+            json={"items": [{"item_id": item_id, "answer": "再交一次"}]},
+        )
+        assert blocked.status_code == 409
+        assert blocked.json()["error"]["code"] == "TEACHER_GRADED"
+
+

@@ -325,9 +325,11 @@ def pending_result(item: dict) -> dict:
 
 
 async def grade_item(item: dict, answer: str, image_paths: list[Path] | None = None) -> dict:
-    """批一题：模型优先；纯照片无视觉或视觉调用失败时转待复核，绝不误判 0 分未作答。"""
+    """批一题：模型优先；纯空作答短路判 0 分不消耗模型调用；纯照片失败转待复核。"""
     answer = (answer or "").strip()
     images = image_paths or []
+    if not answer and not images:
+        return rule_grade(item, "")
     use_vision = bool(images and settings.vision_ready)
     if images and not settings.vision_ready and not answer:
         return pending_result(item)

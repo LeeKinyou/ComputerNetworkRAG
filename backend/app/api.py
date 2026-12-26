@@ -14,7 +14,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -84,9 +84,8 @@ UPLOAD_TYPES = {
     "image/jpg": ".jpg",
     "image/png": ".png",
     "image/webp": ".webp",
-    "image/heic": ".heic",
-    "image/heif": ".heif",
 }
+HEIC_TYPES = {"image/heic", "image/heif", "image/heic-sequence", "image/heif-sequence"}
 MAX_IMAGES_PER_ITEM = 3
 SessionDep = Annotated[AsyncSession, Depends(get_session)]
 
@@ -272,7 +271,9 @@ async def list_courses(session: SessionDep) -> dict:
 @router.get("/courses/{course_id}/chapters")
 async def list_chapters(course_id: str, session: SessionDep) -> dict:
     chapters = (
-        await session.execute(select(Chapter).where(Chapter.course_id == course_id))
+        await session.execute(
+            select(Chapter).where(Chapter.course_id == course_id).order_by(Chapter.sort_order)
+        )
     ).scalars().all()
     return {
         "items": [
@@ -285,7 +286,9 @@ async def list_chapters(course_id: str, session: SessionDep) -> dict:
 @router.get("/courses/{course_id}/concepts")
 async def list_concepts(course_id: str, session: SessionDep) -> dict:
     concepts = (
-        await session.execute(select(Concept).where(Concept.course_id == course_id))
+        await session.execute(
+            select(Concept).where(Concept.course_id == course_id).order_by(Concept.sort_order)
+        )
     ).scalars().all()
     return {
         "items": [
@@ -588,13 +591,24 @@ async def upload_document(
     data = await file.read(limit + 1)
     if len(data) > limit:
         raise _fail(413, "FILE_TOO_LARGE", f"文件超过 {limit} 字节上限")
+    filename = file.filename or "upload.txt"
+    clean_title = title.strip()
+    effective_title = clean_title or Path(filename).stem
+    existing_dup = (
+        await session.execute(
+            select(Document).where(
+                Document.course_id == course_id,
+                (Document.filename == filename) | (Document.title == effective_title),
+            )
+        )
+    ).scalars().first()
     try:
         document = await ingest_document(
             session,
             course_id=course_id,
             chapter_id=chapter_id or None,
-            title=title.strip(),
-            filename=file.filename or "upload.txt",
+            title=clean_title,
+            filename=filename,
             data=data,
             max_bytes=settings.max_upload_bytes,
         )
@@ -629,6 +643,11 @@ async def upload_document(
         "status": document.status,
         "chunk_count": document.chunk_count,
         "graph": graph,
+        "duplicate_warning": (
+            f"知识库中已存在同名文档「{existing_dup.title}」，如无需保留旧版可手动删除。"
+            if existing_dup
+            else None
+        ),
     }
 
 
@@ -658,12 +677,34 @@ async def update_document(
 
 
 @router.post("/documents/{document_id}/graph")
-async def rebuild_document_graph(document_id: str, request: Request, session: SessionDep) -> dict:
-    """手动重抽/回填某份文档的知识图谱（幂等，整份替换旧结果）。"""
+async def rebuild_document_graph(
+    document_id: str,
+    request: Request,
+    session: SessionDep,
+    async_graph: bool = Query(default=False),
+) -> dict:
+    """手动重抽/回填某份文档的知识图谱（幂等，整份替换旧结果；支持后台异步避免 504）。"""
     _require_teacher_request(request, "仅教师可管理知识库")
     document = await session.get(Document, document_id)
     if document is None:
         raise _fail(404, "NOT_FOUND", "文档不存在")
+    if async_graph:
+        if not settings.llm_ready:
+            msg = "未配置大模型，无法抽取知识图谱"
+            document.graph_status = "unavailable"
+            document.graph_error = msg
+            await session.commit()
+            return {"status": "unavailable", "nodes": 0, "relations": 0, "message": msg}
+        document.graph_status = "extracting"
+        document.graph_error = ""
+        await session.commit()
+        asyncio.create_task(run_document_graph_task(document.id))
+        return {
+            "status": "extracting",
+            "nodes": 0,
+            "relations": 0,
+            "message": "已开始后台重新抽取知识图谱",
+        }
     return await extract_document_graph(session, document)
 
 
@@ -846,13 +887,21 @@ async def list_sessions(
         query = query.where(ChatSession.course_id == course_id)
     query = query.where(ChatSession.user_key == user_key)
     sessions = (await session.execute(query)).scalars().all()
-    items = []
-    for item in sessions:
-        session_runs = (
+    session_ids = [item.id for item in sessions]
+    runs_by_session: dict[str, list[Run]] = {}
+    if session_ids:
+        all_runs = (
             await session.execute(
-                select(Run).where(Run.session_id == item.id).order_by(Run.created_at.desc())
+                select(Run)
+                .where(Run.session_id.in_(session_ids))
+                .order_by(Run.created_at.desc())
             )
         ).scalars().all()
+        for run in all_runs:
+            runs_by_session.setdefault(run.session_id, []).append(run)
+    items = []
+    for item in sessions:
+        session_runs = runs_by_session.get(item.id, [])
         last_run = session_runs[0] if session_runs else None
         items.append(
             {
@@ -1867,30 +1916,89 @@ async def analytics_concepts(
 
 
 @router.get("/analytics/students")
-async def analytics_students(request: Request, session: SessionDep, course_id: str = COURSE_ID) -> dict:
-    """教师端学生名单：从作答记录聚合作答量、正确率与最近活跃时间。"""
+async def analytics_students(
+    request: Request,
+    session: SessionDep,
+    course_id: str = COURSE_ID,
+    days: int | None = Query(default=None, ge=1, le=365),
+) -> dict:
+    """教师端学生名单：过滤教师账号，合并选择题、作业提交、子网训练与问答活跃度。"""
     require_teacher(current_account(request))
-    attempts = (
-        await session.execute(select(Attempt).where(Attempt.course_id == course_id))
-    ).scalars().all()
-    user_names = {
-        row.user_key: row.display_name for row in (await session.execute(select(User))).scalars().all()
-    }
+    cutoff = utcnow() - timedelta(days=days) if days is not None else None
+
+    users = (await session.execute(select(User))).scalars().all()
+    user_names = {row.user_key: row.display_name for row in users}
+    teacher_keys = {row.user_key for row in users if row.role == "teacher"}
+
+    attempt_stmt = select(Attempt).where(Attempt.course_id == course_id)
+    sub_stmt = select(Submission).where(Submission.course_id == course_id)
+    drill_stmt = select(SubnetDrillAttempt).where(SubnetDrillAttempt.course_id == course_id)
+    run_stmt = select(Run).where(Run.course_id == course_id)
+    if cutoff is not None:
+        attempt_stmt = attempt_stmt.where(Attempt.created_at >= cutoff)
+        sub_stmt = sub_stmt.where(Submission.submitted_at >= cutoff)
+        drill_stmt = drill_stmt.where(SubnetDrillAttempt.created_at >= cutoff)
+        run_stmt = run_stmt.where(Run.created_at >= cutoff)
+
+    attempts = (await session.execute(attempt_stmt)).scalars().all()
+    submissions = (await session.execute(sub_stmt)).scalars().all()
+    drills = (await session.execute(drill_stmt)).scalars().all()
+    runs = (await session.execute(run_stmt)).scalars().all()
+
     buckets: dict[str, dict[str, object]] = {}
-    for attempt in attempts:
-        bucket = buckets.setdefault(
-            attempt.user_key,
-            {"attempts": 0, "correct": 0, "questions": set(), "last_at": None},
+
+    def ensure_bucket(user_key: str) -> dict[str, object]:
+        return buckets.setdefault(
+            user_key,
+            {
+                "attempts": 0,
+                "correct": 0,
+                "questions": set(),
+                "submissions": 0,
+                "drills": 0,
+                "runs": 0,
+                "last_at": None,
+            },
         )
+
+    def touch(bucket: dict[str, object], ts: datetime | None) -> None:
+        last_at = bucket["last_at"]
+        if ts and (last_at is None or ts > last_at):
+            bucket["last_at"] = ts
+
+    for attempt in attempts:
+        if attempt.user_key in teacher_keys:
+            continue
+        bucket = ensure_bucket(attempt.user_key)
         bucket["attempts"] = int(bucket["attempts"]) + 1  # type: ignore[arg-type]
         if attempt.is_correct:
             bucket["correct"] = int(bucket["correct"]) + 1  # type: ignore[arg-type]
         questions = bucket["questions"]
         if isinstance(questions, set):
             questions.add(attempt.question_id)
-        last_at = bucket["last_at"]
-        if attempt.created_at and (last_at is None or attempt.created_at > last_at):
-            bucket["last_at"] = attempt.created_at
+        touch(bucket, attempt.created_at)
+
+    for sub in submissions:
+        if sub.user_key in teacher_keys:
+            continue
+        bucket = ensure_bucket(sub.user_key)
+        bucket["submissions"] = int(bucket["submissions"]) + 1  # type: ignore[arg-type]
+        touch(bucket, sub.submitted_at or sub.graded_at)
+
+    for drill in drills:
+        if drill.user_key in teacher_keys:
+            continue
+        bucket = ensure_bucket(drill.user_key)
+        bucket["drills"] = int(bucket["drills"]) + 1  # type: ignore[arg-type]
+        touch(bucket, drill.created_at)
+
+    for run in runs:
+        owner = _owner_of(run)
+        if owner in teacher_keys:
+            continue
+        bucket = ensure_bucket(owner)
+        bucket["runs"] = int(bucket["runs"]) + 1  # type: ignore[arg-type]
+        touch(bucket, run.created_at)
 
     items = [
         {
@@ -1902,11 +2010,20 @@ async def analytics_students(request: Request, session: SessionDep, course_id: s
             if int(bucket["attempts"])
             else 0,
             "questions": len(bucket["questions"]) if isinstance(bucket["questions"], set) else 0,
+            "submissions": int(bucket["submissions"]),  # type: ignore[arg-type]
+            "drills": int(bucket["drills"]),  # type: ignore[arg-type]
+            "runs": int(bucket["runs"]),  # type: ignore[arg-type]
             "last_at": iso(bucket["last_at"]) if bucket["last_at"] else None,
         }
         for user_key, bucket in buckets.items()
     ]
-    items.sort(key=lambda item: (-item["attempts"], item["user_key"]))
+    items.sort(
+        key=lambda item: (
+            -item["attempts"],
+            -(item["submissions"] + item["drills"] + item["runs"]),
+            item["user_key"],
+        )
+    )
     return {"course_id": course_id, "total": len(items), "items": items}
 
 
@@ -2104,7 +2221,11 @@ async def practice_wrongbook(
     }
     chapters = {
         chapter.id: chapter
-        for chapter in (await session.execute(select(Chapter).where(Chapter.course_id == course_id))).scalars().all()
+        for chapter in (
+            await session.execute(
+                select(Chapter).where(Chapter.course_id == course_id).order_by(Chapter.sort_order)
+            )
+        ).scalars().all()
     }
 
     latest: dict[str, Attempt] = {}
@@ -2117,31 +2238,39 @@ async def practice_wrongbook(
             wrong_count[attempt.question_id] = wrong_count.get(attempt.question_id, 0) + 1
 
     items = []
+    solved_items = []
     for question_id, attempt in latest.items():
-        if attempt.is_correct:
-            continue
         question = questions.get(question_id)
         if question is None:
             continue
         concept = concepts.get(question.concept_id or "")
         chapter = chapters.get(question.chapter_id)
-        items.append(
-            {
-                "question_id": question.id,
-                "stem": question.stem,
-                "type": question.type,
-                "image_url": question.image_url,
-                "concept_id": question.concept_id,
-                "concept_title": concept.title if concept else "未挂知识点",
-                "chapter_id": question.chapter_id,
-                "chapter_title": chapter.title if chapter else "未挂章节",
-                "wrong": wrong_count.get(question_id, 0),
-                "attempts": total_count.get(question_id, 0),
-                "last_wrong_at": iso(attempt.created_at),
-            }
-        )
+        entry = {
+            "question_id": question.id,
+            "stem": question.stem,
+            "type": question.type,
+            "options": question.options or [],
+            "image_url": question.image_url,
+            "concept_id": question.concept_id,
+            "concept_title": concept.title if concept else "未挂知识点",
+            "chapter_id": question.chapter_id,
+            "chapter_title": chapter.title if chapter else "未挂章节",
+            "wrong": wrong_count.get(question_id, 0),
+            "attempts": total_count.get(question_id, 0),
+            "last_answer": attempt.answer,
+            "expected": question.answer,
+            "explanation": question.explanation,
+            "source": question.source,
+            "last_wrong_at": iso(attempt.created_at),
+        }
+        if not attempt.is_correct:
+            items.append(entry)
+        elif wrong_count.get(question_id):
+            solved_items.append({**entry, "solved_at": iso(attempt.created_at)})
+
     # 错得多的优先；同次数时最近错的排前面（此前是升序，实际把最早错的顶上来）
     items.sort(key=lambda item: (item["wrong"], item["last_wrong_at"] or ""), reverse=True)
+    solved_items.sort(key=lambda item: item.get("solved_at") or "", reverse=True)
 
     groups: dict[str, dict] = {}
     for item in items:
@@ -2158,19 +2287,15 @@ async def practice_wrongbook(
         bucket["wrong"] = int(bucket["wrong"]) + 1
         bucket["items"].append(item)
 
-    solved = sum(
-        1
-        for question_id, attempt in latest.items()
-        if attempt.is_correct and wrong_count.get(question_id)
-    )
     ordered_groups = sorted(groups.values(), key=lambda group: (-int(group["wrong"]), group["title"]))
     return {
         "user_key": user_key,
         "unresolved": len(items),
-        "solved": solved,
+        "solved": len(solved_items),
         "concepts_affected": len(ordered_groups),
         "groups": ordered_groups,
         "items": items[:limit],
+        "solved_items": solved_items[:limit],
     }
 
 
@@ -2317,7 +2442,11 @@ async def learning_next(
     candidate_cap = limit if limit is not None else week_cap + 4
     chapters = {
         chapter.id: chapter
-        for chapter in (await session.execute(select(Chapter).where(Chapter.course_id == course_id))).scalars().all()
+        for chapter in (
+            await session.execute(
+                select(Chapter).where(Chapter.course_id == course_id).order_by(Chapter.sort_order)
+            )
+        ).scalars().all()
     }
     edges = (
         await session.execute(
@@ -2656,13 +2785,14 @@ class SubmissionCreate(BaseModel):
 
 
 class AssignmentPatch(BaseModel):
-    """只改元信息；题目项不在此处改，避免已批提交与题目对不上。"""
+    """修改作业元信息；草稿态或尚无学生提交时也允许编辑题目与评分要点。"""
 
     title: str | None = Field(default=None, min_length=1, max_length=200)
     description: str | None = Field(default=None, max_length=4000)
     chapter_id: str | None = Field(default=None, max_length=36)
     due_at: str | None = None
     status: str | None = None
+    items: list[AssignmentItemIn] | None = None
 
 
 class SubmissionItemPatch(BaseModel):
@@ -2851,7 +2981,7 @@ async def _grade_all(
     answers: dict[str, str],
     images: dict[str, list[Path]] | None = None,
 ) -> list[dict]:
-    """单份作业内按 3 路并发批改；单题异常退规则，不影响其他题。"""
+    """单份作业内按 3 路并发批改；每题独立超时与兜底，绝不因单题超时丢弃其余已批结果。"""
     semaphore = asyncio.Semaphore(3)
     images = images or {}
 
@@ -2863,19 +2993,50 @@ async def _grade_all(
             "rubric": item.rubric or [],
             "score": item.score,
         }
+        item_images = images.get(item.id)
+        item_timeout = 65 if item_images else 45
         async with semaphore:
             try:
                 return await asyncio.wait_for(
-                    grade_item(data, answers.get(item.id, ""), images.get(item.id)), timeout=40
+                    grade_item(data, answers.get(item.id, ""), item_images), timeout=item_timeout
                 )
             except Exception:  # noqa: BLE001
-                if images.get(item.id) and not answers.get(item.id, "").strip():
-                    return pending_result(data)
+                if item_images and not answers.get(item.id, "").strip():
+                    pending = pending_result(data)
+                    pending["feedback"] = "已收到作答照片，自动批改超时，待教师复核"
+                    return pending
                 fallback = rule_grade(data, answers.get(item.id, ""))
                 fallback["fallback"] = True
+                if item_images:
+                    fallback["needs_review"] = True
                 return fallback
 
     return list(await asyncio.gather(*(one(item) for item in items)))
+
+
+async def _grade_submission_bg(
+    submission_id: str,
+    assignment_id: str,
+    answers: dict[str, str],
+    images: dict[str, list[Path]],
+) -> None:
+    """后台异步批改作业，避免多图视觉批改长时间占住 HTTP 连接触发反代 504。"""
+    try:
+        async with AsyncSessionLocal() as session:
+            submission = await session.get(Submission, submission_id)
+            if submission is None:
+                return
+            _, items = await _load_assignment(session, assignment_id)
+            results = await _grade_all(items, answers, images)
+            await _persist_grade(session, submission, items, answers, images, results)
+            await session.commit()
+    except Exception:  # noqa: BLE001
+        async with AsyncSessionLocal() as session:
+            submission = await session.get(Submission, submission_id)
+            if submission is not None and submission.status == "grading":
+                submission.status = "failed"
+                submission.error_code = "GRADE_FAILED"
+                await session.commit()
 
 
 def _image_urls(raw: str) -> list[str]:
@@ -3014,16 +3175,24 @@ async def upload_answer_image(
     file: UploadFile = File(...),
     user_key: str = Depends(scoped_user_key),
 ) -> dict:
-    """作答照片落盘：只收位图、限制单张大小，返回可直接渲染的 /media 地址。"""
+    """作答照片落盘：流式限流防内存撑爆，过滤浏览器/视觉模型不兼容的 HEIC 原图。"""
     content_type = (file.content_type or "").lower().split(";")[0].strip()
+    filename_lower = (file.filename or "").lower()
+    if content_type in HEIC_TYPES or filename_lower.endswith((".heic", ".heif")):
+        raise _fail(
+            400,
+            "UNSUPPORTED_IMAGE_TYPE",
+            "暂不支持 iPhone HEIC 原图，请在手机相机设置或相册中转为 JPG / PNG / WebP 后上传",
+        )
     ext = UPLOAD_TYPES.get(content_type)
     if not ext:
-        raise _fail(400, "UNSUPPORTED_IMAGE_TYPE", "只支持 JPG / PNG / WebP / HEIC 图片")
-    data = await file.read()
+        raise _fail(400, "UNSUPPORTED_IMAGE_TYPE", "只支持 JPG / PNG / WebP 图片")
+    limit = settings.max_upload_bytes
+    data = await file.read(limit + 1)
     if not data:
         raise _fail(400, "EMPTY_FILE", "图片内容为空")
-    if len(data) > settings.max_upload_bytes:
-        limit_mb = settings.max_upload_bytes // (1024 * 1024)
+    if len(data) > limit:
+        limit_mb = limit // (1024 * 1024)
         raise _fail(413, "FILE_TOO_LARGE", f"单张图片不能超过 {limit_mb} MB")
     UPLOAD_ROOT.mkdir(parents=True, exist_ok=True)
     name = f"{datetime.now(UTC).strftime('%Y%m%d')}-{uuid.uuid4().hex[:16]}{ext}"
@@ -3162,7 +3331,10 @@ async def import_assignment(
     except AssignmentImportError as exc:
         raise _fail(400, "IMPORT_PARSE_FAILED", f"第 {exc.line} 行：{exc.message}") from exc
 
-    validated = _validate_items([AssignmentItemIn(**item) for item in parsed["items"]])
+    try:
+        validated = _validate_items([AssignmentItemIn(**item) for item in parsed["items"]])
+    except ValidationError as exc:
+        raise _fail(400, "IMPORT_PARSE_FAILED", "导入题目格式或分值超出允许范围，请检查 Markdown 内容") from exc
     account = current_account(request)
     assignment = await _create_assignment(
         session,
@@ -3250,9 +3422,39 @@ async def update_assignment(
     session: SessionDep,
     request: Request,
 ) -> dict:
-    """改标题/截止/章节/状态；题目项不在此处改，避免已批提交与题目对不上。"""
+    """修改作业元信息；草稿态或尚无提交时也支持更新题目与评分要点。"""
     _require_teacher_request(request)
     assignment, items = await _load_assignment(session, assignment_id)
+    if payload.items is not None:
+        sub_count = int(
+            (
+                await session.execute(
+                    select(func.count(Submission.id)).where(Submission.assignment_id == assignment.id)
+                )
+            ).scalar_one()
+        )
+        if assignment.status != "draft" and sub_count > 0:
+            raise _fail(400, "ASSIGNMENT_HAS_SUBMISSIONS", "已有学生提交，不能再修改作业题目")
+        validated = _validate_items(payload.items)
+        await session.execute(delete(AssignmentItem).where(AssignmentItem.assignment_id == assignment.id))
+        new_items: list[AssignmentItem] = []
+        for item in validated:
+            row = AssignmentItem(
+                id=new_id(),
+                assignment_id=assignment.id,
+                ordinal=item["ordinal"],
+                type=item["type"],
+                stem=item["stem"],
+                reference=item["reference"],
+                rubric=item["rubric"],
+                score=item["score"],
+                concept_id=item.get("concept_id"),
+                difficulty=item.get("difficulty", "medium"),
+            )
+            session.add(row)
+            new_items.append(row)
+        items = new_items
+        assignment.total_score = sum(item["score"] for item in validated)
     if payload.status is not None:
         if payload.status not in {"draft", "published", "closed"}:
             raise _fail(400, "INVALID_STATUS", "作业状态只能是 draft / published / closed")
@@ -3288,7 +3490,15 @@ async def delete_assignment(
     submission_ids = (
         await session.execute(select(Submission.id).where(Submission.assignment_id == assignment.id))
     ).scalars().all()
+    orphan_urls: set[str] = set()
     if submission_ids:
+        sub_items = (
+            await session.execute(
+                select(SubmissionItem).where(SubmissionItem.submission_id.in_(submission_ids))
+            )
+        ).scalars().all()
+        for row in sub_items:
+            orphan_urls.update(_image_urls(row.image_paths))
         await session.execute(
             delete(SubmissionItem).where(SubmissionItem.submission_id.in_(submission_ids))
         )
@@ -3296,6 +3506,20 @@ async def delete_assignment(
     await session.execute(delete(AssignmentItem).where(AssignmentItem.assignment_id == assignment.id))
     await session.execute(delete(Assignment).where(Assignment.id == assignment.id))
     await session.commit()
+    # 清理不再被其他提交引用的作答上传图片，避免磁盘孤儿文件堆积
+    if orphan_urls:
+        remaining_raw = (await session.execute(select(SubmissionItem.image_paths))).scalars().all()
+        still_used: set[str] = set()
+        for raw in remaining_raw:
+            still_used.update(_image_urls(raw))
+        upload_root = UPLOAD_ROOT.resolve()
+        for url in orphan_urls - still_used:
+            candidate = (MEDIA_ROOT / url.removeprefix("/media/")).resolve()
+            if upload_root in candidate.parents and candidate.is_file():
+                try:
+                    candidate.unlink()
+                except OSError:
+                    pass
 
 
 @router.post("/assignments/{assignment_id}/submissions", status_code=201)
@@ -3305,6 +3529,7 @@ async def submit_assignment(
     session: SessionDep,
     request: Request,
     user_key: str | None = None,
+    async_grade: bool = Query(default=False),
 ) -> dict:
     owner_key = ensure_owner(current_account(request), user_key)
     assignment, items = await _load_assignment(session, assignment_id)
@@ -3329,7 +3554,7 @@ async def submit_assignment(
             candidate = (MEDIA_ROOT / raw.removeprefix("/media/")).resolve()
             if MEDIA_ROOT.resolve() not in candidate.parents:
                 continue
-            if candidate.is_file() and candidate.suffix.lower() in {".jpg", ".png", ".webp", ".heic", ".heif"}:
+            if candidate.is_file() and candidate.suffix.lower() in {".jpg", ".png", ".webp"}:
                 paths.append(candidate)
         if paths:
             images[item_id] = paths
@@ -3341,6 +3566,9 @@ async def submit_assignment(
             )
         )
     ).scalars().first()
+    if existing and existing.source == "teacher":
+        raise _fail(409, "TEACHER_GRADED", "教师已完成人工批改，不能再重新提交覆盖成绩")
+
     submission = existing or Submission(
         id=new_id(),
         assignment_id=assignment.id,
@@ -3353,19 +3581,12 @@ async def submit_assignment(
     session.add(submission)
     await session.flush()
 
-    try:
-        results = await asyncio.wait_for(_grade_all(items, answers, images), timeout=55)
-    except asyncio.TimeoutError:
-        results = []
-        for item in items:
-            data = {"type": item.type, "stem": item.stem, "reference": item.reference, "rubric": item.rubric or [], "score": item.score}
-            if images.get(item.id) and not answers.get(item.id, "").strip():
-                results.append(pending_result(data))
-            else:
-                fallback = rule_grade(data, answers.get(item.id, ""))
-                fallback["fallback"] = True
-                results.append(fallback)
+    if async_grade and (settings.llm_ready or settings.vision_ready):
+        await session.commit()
+        asyncio.create_task(_grade_submission_bg(submission.id, assignment.id, answers, images))
+        return await _submission_payload(session, submission)
 
+    results = await _grade_all(items, answers, images)
     await _persist_grade(session, submission, items, answers, images, results)
     await session.commit()
     return await _submission_payload(session, submission)
@@ -3387,20 +3608,26 @@ async def list_submissions(
         )
     ).scalars().all()
     review_counts: dict[str, int] = {}
-    for submission_id, count in (
-        await session.execute(
-            select(SubmissionItem.submission_id, func.count(SubmissionItem.id))
-            .where(
-                SubmissionItem.submission_id.in_([sub.id for sub in subs]),
-                SubmissionItem.needs_review.is_(True),
+    if subs:
+        for submission_id, count in (
+            await session.execute(
+                select(SubmissionItem.submission_id, func.count(SubmissionItem.id))
+                .where(
+                    SubmissionItem.submission_id.in_([sub.id for sub in subs]),
+                    SubmissionItem.needs_review.is_(True),
+                )
+                .group_by(SubmissionItem.submission_id)
             )
-            .group_by(SubmissionItem.submission_id)
-        )
-    ).all():
-        review_counts[submission_id] = int(count)
-    user_names = {
-        row.user_key: row.display_name for row in (await session.execute(select(User))).scalars().all()
-    }
+        ).all():
+            review_counts[submission_id] = int(count)
+    all_users = (await session.execute(select(User).order_by(User.user_key))).scalars().all()
+    user_names = {row.user_key: row.display_name for row in all_users}
+    submitted_keys = {sub.user_key for sub in subs}
+    missing_students = [
+        {"user_key": row.user_key, "display_name": row.display_name}
+        for row in all_users
+        if row.role == "student" and row.user_key not in submitted_keys
+    ]
     return {
         "assignment": {
             "id": assignment.id,
@@ -3408,6 +3635,7 @@ async def list_submissions(
             "total_score": assignment.total_score,
             "item_count": len(items),
         },
+        "missing_students": missing_students,
         "items": [
             {
                 "submission_id": sub.id,
@@ -3521,6 +3749,7 @@ async def regrade_submission(
     submission_id: str,
     session: SessionDep,
     request: Request,
+    async_grade: bool = Query(default=False),
 ) -> dict:
     _require_teacher_request(request)
     submission = await session.get(Submission, submission_id)
@@ -3538,18 +3767,14 @@ async def regrade_submission(
             if path.is_file():
                 images.setdefault(row.item_id, []).append(path)
 
-    try:
-        results = await asyncio.wait_for(_grade_all(items, answers, images), timeout=55)
-    except asyncio.TimeoutError:
-        results = []
-        for item in items:
-            data = {"type": item.type, "stem": item.stem, "reference": item.reference, "rubric": item.rubric or [], "score": item.score}
-            if images.get(item.id) and not answers.get(item.id, "").strip():
-                results.append(pending_result(data))
-            else:
-                fallback = rule_grade(data, answers.get(item.id, ""))
-                fallback["fallback"] = True
-                results.append(fallback)
+    if async_grade and (settings.llm_ready or settings.vision_ready):
+        submission.status = "grading"
+        submission.error_code = None
+        await session.commit()
+        asyncio.create_task(_grade_submission_bg(submission.id, submission.assignment_id, answers, images))
+        return await _submission_payload(session, submission)
+
+    results = await _grade_all(items, answers, images)
     await _persist_grade(session, submission, items, answers, images, results)
     await session.commit()
     return await _submission_payload(session, submission)

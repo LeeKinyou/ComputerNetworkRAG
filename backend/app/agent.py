@@ -15,6 +15,7 @@ import json
 import logging
 import re
 import time
+import weakref
 from typing import Any, TypedDict
 
 from langgraph.checkpoint.memory import InMemorySaver
@@ -415,8 +416,9 @@ async def finalize_node(state: TutorState) -> dict:
     cards = state.get("cards", [])
     citations = state.get("evidence", [])
     if status != "cancelled":
-        for index in range(0, len(answer), 24):
-            await emit(run_id, "token", {"text": answer[index : index + 24]})
+        # 每 64 字符写一次流式片段，显著减少 SQLite 写锁竞争同时保持平滑流式体验
+        for index in range(0, len(answer), 64):
+            await emit(run_id, "token", {"text": answer[index : index + 64]})
             await asyncio.sleep(0.02)
     cancelled_by_user = False
     async with session_scope() as session:
@@ -494,8 +496,28 @@ def bind_checkpointer(checkpointer: Any) -> None:
     agent_graph = build_graph(checkpointer)
 
 
+_LOOP_SEMAPHORES: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _concurrency_guard() -> asyncio.Semaphore:
+    """按当前事件循环懒初始化并发信号量，接线 WORKER_CONCURRENCY 并兼容多 loop 测试。"""
+    loop = asyncio.get_running_loop()
+    sem = _LOOP_SEMAPHORES.get(loop)
+    if sem is None:
+        sem = asyncio.Semaphore(max(1, settings.worker_concurrency))
+        _LOOP_SEMAPHORES[loop] = sem
+    return sem
+
+
 async def execute_run(run_id: str, resume: dict | None = None) -> None:
-    """执行或恢复一次 run。所有异常收敛为 run.failed，不向 SSE 抛堆栈。"""
+    """执行或恢复一次 run。受 WORKER_CONCURRENCY 并发限流，所有异常收敛为 run.failed。"""
+    async with _concurrency_guard():
+        await _execute_run_inner(run_id, resume=resume)
+
+
+async def _execute_run_inner(run_id: str, resume: dict | None = None) -> None:
     try:
         async with session_scope() as session:
             run = await session.get(Run, run_id)

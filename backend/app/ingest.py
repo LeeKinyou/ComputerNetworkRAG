@@ -88,7 +88,10 @@ def _parse_pdf(data: bytes) -> list[Section]:
 
     sections: list[Section] = []
     for index, page in enumerate(reader.pages, start=1):
-        text = (page.extract_text() or "").strip()
+        try:
+            text = (page.extract_text() or "").strip()
+        except Exception:  # noqa: BLE001
+            text = ""
         if text:
             sections.append(Section(section_path=[], page=index, text=text))
     if not sections:
@@ -101,8 +104,18 @@ def _parse_pdf(data: bytes) -> list[Section]:
 
 def _parse_docx(data: bytes) -> list[Section]:
     from docx import Document as DocxDocument
+    from docx.oxml.table import CT_Tbl
+    from docx.oxml.text.paragraph import CT_P
+    from docx.table import Table
+    from docx.text.paragraph import Paragraph
 
-    document = DocxDocument(io.BytesIO(data))
+    try:
+        document = DocxDocument(io.BytesIO(data))
+    except Exception as exc:  # pragma: no cover - 损坏文件归一化为 422
+        raise IngestError(
+            "DOCUMENT_PARSE_FAILED", "Word 文档解析失败，请确认文件未损坏且为标准 .docx 格式"
+        ) from exc
+
     sections: list[Section] = []
     path: list[str] = []
     buffer: list[str] = []
@@ -114,18 +127,31 @@ def _parse_docx(data: bytes) -> list[Section]:
                 sections.append(Section(section_path=list(path), page=None, text=body))
             buffer.clear()
 
-    for paragraph in document.paragraphs:
-        text = paragraph.text.strip()
-        if not text:
-            continue
-        style = (paragraph.style.name or "").lower()
-        if style.startswith("heading") or style.startswith("标题"):
-            flush()
-            digits = re.findall(r"\d+", style)
-            level = int(digits[0]) if digits else len(path) + 1
-            path = path[: max(level - 1, 0)] + [text]
-        else:
-            buffer.append(text)
+    body_el = document.element.body
+    if body_el is not None:
+        for child in body_el.iterchildren():
+            if isinstance(child, CT_P):
+                paragraph = Paragraph(child, document)
+                text = paragraph.text.strip()
+                if not text:
+                    continue
+                style = ((paragraph.style.name if paragraph.style else "") or "").lower()
+                if style.startswith("heading") or style.startswith("标题"):
+                    flush()
+                    digits = re.findall(r"\d+", style)
+                    level = int(digits[0]) if digits else len(path) + 1
+                    path = path[: max(level - 1, 0)] + [text]
+                else:
+                    buffer.append(text)
+            elif isinstance(child, CT_Tbl):
+                table = Table(child, document)
+                rows_text: list[str] = []
+                for row in table.rows:
+                    cells = [re.sub(r"\s+", " ", cell.text).strip() for cell in row.cells]
+                    if any(cells):
+                        rows_text.append(" | ".join(cells))
+                if rows_text:
+                    buffer.append("\n".join(rows_text))
     flush()
     if not sections:
         raise IngestError("DOCUMENT_TEXT_UNAVAILABLE", "文档没有可提取的正文")
@@ -135,15 +161,29 @@ def _parse_docx(data: bytes) -> list[Section]:
 def _parse_pptx(data: bytes) -> list[Section]:
     from pptx import Presentation
 
-    presentation = Presentation(io.BytesIO(data))
+    try:
+        presentation = Presentation(io.BytesIO(data))
+    except Exception as exc:  # pragma: no cover - 损坏文件归一化为 422
+        raise IngestError(
+            "DOCUMENT_PARSE_FAILED", "演示文稿解析失败，请确认文件未损坏且为标准 .pptx 格式"
+        ) from exc
+
     sections: list[Section] = []
     for index, slide in enumerate(presentation.slides, start=1):
-        texts = []
+        texts: list[str] = []
         for shape in slide.shapes:
             if getattr(shape, "has_text_frame", False):
                 body = (shape.text_frame.text or "").strip()
                 if body:
                     texts.append(body)
+            if getattr(shape, "has_table", False):
+                table_rows: list[str] = []
+                for row in shape.table.rows:
+                    cells = [re.sub(r"\s+", " ", cell.text).strip() for cell in row.cells]
+                    if any(cells):
+                        table_rows.append(" | ".join(cells))
+                if table_rows:
+                    texts.append("\n".join(table_rows))
         if texts:
             sections.append(Section(section_path=[], page=index, text="\n".join(texts)))
     if not sections:

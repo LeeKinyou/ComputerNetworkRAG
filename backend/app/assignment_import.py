@@ -60,6 +60,18 @@ def _rebalance_rubric(entries: list[dict], total: int, line: int, warnings: list
     if current == total and all(entry["score"] > 0 for entry in entries):
         return entries
 
+    if len(entries) > total:
+        # 要点数超过题目总分时截断合并，避免每条至少 1 分导致合计超过总分
+        warnings.append(
+            {
+                "line": line,
+                "message": f"评分要点数量（{len(entries)}）超过题目总分（{total} 分），已合并为 {total} 条要点",
+            }
+        )
+        head = entries[: total - 1]
+        tail_text = "；".join(item["text"] for item in entries[total - 1 :])
+        return [{"text": item["text"], "score": 1} for item in head] + [{"text": tail_text, "score": 1}]
+
     warnings.append({"line": line, "message": f"评分要点合计 {current} 分与题目 {total} 分不一致，已均分"})
     base = total // len(entries)
     result = []

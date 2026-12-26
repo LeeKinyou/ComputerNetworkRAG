@@ -292,3 +292,11 @@ async def test_document_citations_isolate_student_questions(auth_on):
         await login(client, "teacher", "teach-pass")
         teacher_view = (await client.get("/api/v2/documents/doc_priv/citations")).json()
         assert {item["question"] for item in teacher_view["items"]} == {"demo 的私密提问", "林晓的提问"}
+
+
+async def test_media_uploads_requires_auth_when_enabled(auth_on):
+    async with api_harness() as (client, factory):
+        await seed_course(factory)
+        res = await client.get("/media/uploads/does-not-exist.png")
+        assert res.status_code == 401
+

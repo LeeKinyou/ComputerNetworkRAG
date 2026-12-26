@@ -182,6 +182,95 @@ SEED_DOCUMENTS = [
             ),
         ],
     },
+    {
+        "id": "doc_seed_04",
+        "title": "计算机网络精要讲义 · 第 1–2 章：分层模型与数据链路层",
+        "filename": "chapter1-2-osi-datalink.md",
+        "mime": "text/markdown",
+        "chapter_id": "ch_02",
+        "chunks": [
+            (
+                ["第 1 章", "OSI 七层模型"],
+                None,
+                "OSI 七层模型自下而上依次为物理层、数据链路层、网络层、传输层、会话层、表示层和应用层。"
+                "每一层通过接口为上一层提供服务并封装本层首部：链路层处理帧（Frame）与 MAC 寻址，"
+                "网络层处理分组（Packet）与路由选择，传输层提供进程到进程的端到端交付。",
+            ),
+            (
+                ["第 2 章", "以太网与 CSMA/CD"],
+                None,
+                "以太网（IEEE 802.3）最小帧长为 64 字节（数据字段最小 46 字节），确保在最大冲突域内发送完一帧前"
+                "能检测到冲突。半双工共享信道使用 CSMA/CD（先听后发、边发边听、冲突停发、二进制指数退避）；"
+                "现代全双工交换式以太网每个端口独占冲突域，不再需要 CSMA/CD。",
+            ),
+            (
+                ["第 2 章", "MAC 地址与 ARP"],
+                None,
+                "MAC 地址长 48 位（前 24 位为厂商 OUI），在单个广播域内唯一标识网卡接口。"
+                "ARP 协议用于在同一局域网内将已知 IPv4 地址解析为 MAC 地址：主机发送广播 ARP Request，"
+                "目标主机返回单播 ARP Reply，并将映射写入本地 ARP 缓存表。",
+            ),
+        ],
+    },
+    {
+        "id": "doc_seed_05",
+        "title": "计算机网络精要讲义 · 第 4 章：传输层（TCP / UDP）",
+        "filename": "chapter4-transport.md",
+        "mime": "text/markdown",
+        "chapter_id": "ch_04",
+        "chunks": [
+            (
+                ["4.1 传输层", "TCP 与 UDP 对比"],
+                None,
+                "UDP 提供无连接、不可靠、面向报文的传输服务，首部仅 8 字节，无拥塞控制，适合 DNS 查询、语音视频等"
+                "对时延敏感且可容忍少量丢包的场景。TCP 提供面向连接、可靠、有序、全双工的字节流服务，"
+                "通过序列号、确认应答、超时重传、滑动窗口流量控制与拥塞控制保障可靠性。",
+            ),
+            (
+                ["4.2 TCP 连接", "三次握手与四次挥手"],
+                None,
+                "TCP 三次握手顺序为 SYN → SYN+ACK → ACK：前两次同步双方初始序号，第三次 ACK 确认客户端接收与发送能力正常，"
+                "并避免网络中滞留的历史重复连接请求被误建立。连接释放需四次挥手，主动关闭方在 TIME_WAIT 等待 2MSL，"
+                "确保最后一个 ACK 到达并使旧连接报文在网络中消逝。",
+            ),
+            (
+                ["4.3 TCP 拥塞控制", "cwnd 调节机制"],
+                None,
+                "TCP 拥塞控制通过拥塞窗口 cwnd 与慢启动阈值 ssthresh 调节发送速率：慢启动阶段每个 RTT 使 cwnd 指数翻倍；"
+                "达到 ssthresh 后进入拥塞避免线性增长（每 RTT 加 1 MSS）。收到三个重复 ACK 触发快重传与快恢复（cwnd 减半），"
+                "发生超时则判定网络严重拥塞，ssthresh 减半且 cwnd 回落到 1 MSS 重新慢启动。",
+            ),
+        ],
+    },
+    {
+        "id": "doc_seed_06",
+        "title": "计算机网络精要讲义 · 第 5–6 章：应用层与网络安全",
+        "filename": "chapter5-6-app-security.md",
+        "mime": "text/markdown",
+        "chapter_id": "ch_05",
+        "chunks": [
+            (
+                ["第 5 章", "DNS 与 HTTP"],
+                None,
+                "DNS 采用分层分布式命名空间（根域名服务器 → 顶级域 → 权威域名服务器），主机到本地 DNS 通常采用递归查询，"
+                "本地 DNS 向上级服务器多采用迭代查询，并配合本地缓存加速解析。HTTP/1.1 支持持久连接与管道化，"
+                "HTTP/2 引入二进制分帧与单连接多路复用消除应用层队头阻塞，HTTP/3 基于 UDP 上的 QUIC 进一步降低建连时延。",
+            ),
+            (
+                ["第 5 章", "TLS 与数字证书"],
+                None,
+                "TLS 位于应用层与传输层之间，为 HTTPS 提供机密性（对称加密）、完整性（MAC/AEAD）与身份认证（数字证书）。"
+                "数字证书由可信 CA 使用私钥签名，将服务器公钥与域名身份绑定；客户端用内置 CA 公钥验签，防止中间人伪造公钥。",
+            ),
+            (
+                ["第 6 章", "加密体制与防火墙"],
+                None,
+                "对称加密（如 AES）加解密使用同一密钥、运算快，适合大数据量加密；非对称加密（如 RSA/ECDHE）公私钥分离，"
+                "适合安全密钥交换与数字签名。防火墙部署在网络边界执行访问控制：包过滤防火墙按五元组（源/目的 IP、端口、协议）"
+                "在网络层和传输层过滤，应用层代理防火墙还能检查具体应用协议载荷。",
+            ),
+        ],
+    },
 ]
 
 
@@ -515,7 +604,7 @@ QUESTIONS = [
     },
     {
         "id": "q_ch6_01",
-        "chapter_id": "ch_06",
+        "chapter_id": "ch_05",
         "concept_id": "tls",
         "type": "single",
         "stem": "TLS 不提供下列哪项能力？",
@@ -532,7 +621,7 @@ QUESTIONS = [
     },
     {
         "id": "q_ch6_02",
-        "chapter_id": "ch_06",
+        "chapter_id": "ch_05",
         "concept_id": "tls",
         "type": "judge",
         "stem": "数字证书的作用是把公钥与身份绑定，并由可信 CA 签名。",
@@ -579,7 +668,7 @@ QUESTIONS = [
     },
     {
         "id": "q_ch1_05",
-        "chapter_id": "ch_01",
+        "chapter_id": "ch_02",
         "concept_id": "ethernet",
         "type": "single",
         "stem": "下图是以太网 V2 帧的字段结构。数据字段最小为 46 字节，主要是为了保证什么？",
@@ -614,7 +703,7 @@ QUESTIONS = [
     },
     {
         "id": "q_ch1_07",
-        "chapter_id": "ch_01",
+        "chapter_id": "ch_02",
         "concept_id": "ethernet",
         "type": "judge",
         "stem": "CSMA/CD 可以用于全双工交换式以太网。",
@@ -936,7 +1025,7 @@ QUESTIONS = [
     },
     {
         "id": "q_ch6_05",
-        "chapter_id": "ch_06",
+        "chapter_id": "ch_03",
         "concept_id": "nat",
         "type": "single",
         "stem": "图中多台内网主机共享一个公网 IP，NAT 设备主要靠什么区分不同会话？",
@@ -954,7 +1043,7 @@ QUESTIONS = [
     },
     {
         "id": "q_ch6_06",
-        "chapter_id": "ch_06",
+        "chapter_id": "ch_03",
         "concept_id": "route",
         "type": "judge",
         "stem": "默认路由 0.0.0.0/0 的掩码长度为 0，可以匹配任意目的地址。",
@@ -969,7 +1058,7 @@ QUESTIONS = [
     },
     {
         "id": "q_ch6_07",
-        "chapter_id": "ch_06",
+        "chapter_id": "ch_03",
         "concept_id": "icmp",
         "type": "single",
         "stem": "traceroute 主要利用 ICMP 的哪种机制逐跳发现路径？",
@@ -1709,10 +1798,15 @@ async def _seed_concepts(session) -> None:
 
 
 async def _seed_questions(session) -> None:
-    """题库幂等补种：旧演示库缺哪道就补哪道，新增题目不需要清库。"""
-    existing = set((await session.execute(select(Question.id))).scalars().all())
+    """题库幂等补种：缺哪道补哪道，并纠偏历史错挂章节的预置题目。"""
+    existing_rows = {
+        row.id: row for row in (await session.execute(select(Question))).scalars().all()
+    }
     for index, item in enumerate(QUESTIONS):
-        if item["id"] in existing:
+        row = existing_rows.get(item["id"])
+        if row is not None:
+            if row.chapter_id != item["chapter_id"]:
+                row.chapter_id = item["chapter_id"]
             continue
         session.add(
             Question(
@@ -1725,6 +1819,42 @@ async def _seed_questions(session) -> None:
     await session.commit()
 
 
+async def _seed_documents(session) -> None:
+    """预置精要讲义幂等补种：覆盖全 6 章核心概念，消除其余章节「暂无原文出处」。"""
+    existing = set((await session.execute(select(Document.id))).scalars().all())
+    added = False
+    for doc in SEED_DOCUMENTS:
+        if doc["id"] in existing:
+            continue
+        added = True
+        document = Document(
+            id=doc["id"],
+            course_id=COURSE_ID,
+            chapter_id=doc["chapter_id"],
+            title=doc["title"],
+            filename=doc["filename"],
+            mime=doc["mime"],
+            size=sum(len(c[2].encode("utf-8")) for c in doc["chunks"]),
+            status="ready",
+            chunk_count=len(doc["chunks"]),
+        )
+        session.add(document)
+        await session.flush()
+        for ordinal, (section_path, page, text) in enumerate(doc["chunks"]):
+            session.add(
+                Chunk(
+                    id=new_id(),
+                    document_id=document.id,
+                    ordinal=ordinal,
+                    section_path=section_path,
+                    page=page,
+                    text=text,
+                )
+            )
+    if added:
+        await session.commit()
+
+
 USERS = [
     {"user_key": "teacher", "display_name": "教师", "role": "teacher", "note": ""},
     {"user_key": "demo_user", "display_name": "李金洋", "role": "student", "note": "主账号"},
@@ -1734,12 +1864,41 @@ USERS = [
 
 
 async def _seed_users(session) -> None:
-    """账号资料幂等补种：只补缺失账号，不覆盖库里已经改过的展示名。"""
-    existing = set((await session.execute(select(User.user_key))).scalars().all())
-    for row in USERS:
-        if row["user_key"] in existing:
+    """账号资料幂等补种与 .env AUTH_ACCOUNTS 同步：
+    - 始终把 AUTH_ACCOUNTS 中配置的所有账号同步进 users 表（新增学生立即可见）；
+    - 内置演示学生仅在免鉴权或非生产模式（dev/beta/test）下自动补种，避免污染 prod 班级名单。
+    """
+    from app.auth import accounts as auth_accounts
+    from app.config import settings
+
+    existing_rows = {
+        row.user_key: row for row in (await session.execute(select(User))).scalars().all()
+    }
+    preset_by_key = {row["user_key"]: row for row in USERS}
+
+    # 1. 同步 AUTH_ACCOUNTS 配置的真实账号（accounts() 返回 username -> (role, password)）
+    for username, (role, _password) in auth_accounts().items():
+        if username in existing_rows:
+            row = existing_rows[username]
+            if row.role != role:
+                row.role = role
             continue
-        session.add(User(**row))
+        preset = preset_by_key.get(username)
+        display_name = preset["display_name"] if preset else ("教师" if role == "teacher" else username)
+        note = preset["note"] if preset else ""
+        new_user = User(user_key=username, display_name=display_name, role=role, note=note)
+        session.add(new_user)
+        existing_rows[username] = new_user
+
+    # 2. 仅开发/测试/beta 或免鉴权模式下补齐内置演示学生
+    allow_demo_seed = (not settings.auth_enabled) or (
+        settings.app_env.strip().lower() in {"development", "beta", "dev", "test"}
+    )
+    if allow_demo_seed:
+        for row in USERS:
+            if row["user_key"] in existing_rows:
+                continue
+            session.add(User(**row))
     await session.commit()
 
 
@@ -1789,6 +1948,7 @@ async def seed_if_empty() -> None:
         if existing:
             await _seed_users(session)
             await _seed_concepts(session)
+            await _seed_documents(session)
             await _seed_questions(session)
             await _seed_assignments(session)
             return

@@ -26,6 +26,7 @@ class Settings(BaseSettings):
 
     # 鉴权：AUTH_ACCOUNTS 格式为 username:role:password，多条用 ; 分隔
     auth_enabled: bool = True
+    cookie_secure: bool = False
     auth_accounts: str = (
         "teacher:teacher:teacher2026;"
         "demo_user:student:demo2026;"
@@ -51,7 +52,7 @@ class Settings(BaseSettings):
 
     llm_base_url: str = "https://api.deepseek.com"
     llm_api_key: str = ""
-    llm_model: str = "deepseek-flash"
+    llm_model: str = "deepseek-chat"
     # 图片作业走独立的多模态端点；三项留空时图片只存档，不改动文本批改链路。
     llm_vision_model: str = ""
     llm_vision_base_url: str = ""

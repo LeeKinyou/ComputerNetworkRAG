@@ -143,3 +143,17 @@ async def test_submit_drops_path_traversal(no_vision):
         )
         assert submit.status_code == 201
         assert submit.json()["items"][0]["image_urls"] == []
+
+
+async def test_upload_rejects_heic_with_clear_guidance():
+    async with api_harness() as (client, factory):
+        await seed_course(factory)
+        response = await client.post(
+            "/api/v2/uploads/images",
+            files={"file": ("IMG_001.heic", b"fake-heic", "image/heic")},
+        )
+        assert response.status_code == 400
+        body = response.json()["error"]
+        assert body["code"] == "UNSUPPORTED_IMAGE_TYPE"
+        assert "HEIC" in body["message"]
+

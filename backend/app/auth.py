@@ -84,7 +84,7 @@ def issue_token(account: Account) -> str:
     return f"{body}.{_sign(body)}"
 
 
-def read_token(token: str | None) -> Account | None:
+def _decode_token_payload(token: str | None) -> dict[str, Any] | None:
     if not token or "." not in token:
         return None
     body, signature = token.rsplit(".", 1)
@@ -97,11 +97,28 @@ def read_token(token: str | None) -> Account | None:
         return None
     if int(payload.get("exp") or 0) < int(time.time()):
         return None
+    return payload
+
+
+def read_token(token: str | None) -> Account | None:
+    payload = _decode_token_payload(token)
+    if not payload:
+        return None
     username = str(payload.get("sub") or "")
     role = str(payload.get("role") or "")
     if not username or role not in ROLES:
         return None
     return Account(username=username, role=role, user_key=str(payload.get("key") or username))
+
+
+def should_renew_cookie(request: Request) -> bool:
+    """会话剩余有效期不足一半时触发滑动续期，避免长会话中途突然 401。"""
+    token = request.cookies.get(COOKIE_NAME)
+    payload = _decode_token_payload(token)
+    if not payload:
+        return False
+    remaining = int(payload.get("exp") or 0) - int(time.time())
+    return 0 < remaining < TOKEN_TTL_SECONDS // 2
 
 
 def current_account(request: Request) -> Account | None:
@@ -126,12 +143,13 @@ def set_session_cookie(response: Response, account: Account) -> None:
         max_age=TOKEN_TTL_SECONDS,
         httponly=True,
         samesite="lax",
+        secure=settings.cookie_secure,
         path="/",
     )
 
 
 def clear_session_cookie(response: Response) -> None:
-    response.delete_cookie(COOKIE_NAME, path="/")
+    response.delete_cookie(COOKIE_NAME, path="/", samesite="lax", secure=settings.cookie_secure)
 
 
 def fail(status: int, code: str, message: str) -> HTTPException:

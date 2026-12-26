@@ -225,10 +225,7 @@ async def extract_payload(
     results = await asyncio.gather(*(_call_llm(prompt) for prompt in prompts), return_exceptions=True)
 
     topics: list[str] = []
-    merged_concepts: list[dict] = []
-    by_key: dict[str, dict] = {}
-    merged_relations: list[dict] = []
-    seen_edges: set[tuple[str, str, str]] = set()
+    batch_outputs: list[tuple[list[dict], list[dict]]] = []
     failures = 0
     for result in results:
         if isinstance(result, Exception):
@@ -243,11 +240,38 @@ async def extract_payload(
             continue
         if topic:
             topics.append(topic)
-        for concept in concepts:
-            if concept["key"] in by_key or len(merged_concepts) >= MAX_CONCEPTS:
-                continue
-            by_key[concept["key"]] = concept
-            merged_concepts.append(concept)
+        batch_outputs.append((concepts, relations))
+
+    if failures == len(prompts):
+        raise RuntimeError("所有抽取批次均失败")
+
+    # 长文档按批次均分节点配额，再回填剩余名额，避免第一批占满 30 个上限导致后半文档丢失
+    merged_concepts: list[dict] = []
+    by_key: dict[str, dict] = {}
+    if batch_outputs:
+        per_batch_quota = max(4, MAX_CONCEPTS // len(batch_outputs))
+        for concepts, _ in batch_outputs:
+            added = 0
+            for concept in concepts:
+                if added >= per_batch_quota or len(merged_concepts) >= MAX_CONCEPTS:
+                    break
+                if concept["key"] in by_key:
+                    continue
+                by_key[concept["key"]] = concept
+                merged_concepts.append(concept)
+                added += 1
+        for concepts, _ in batch_outputs:
+            for concept in concepts:
+                if len(merged_concepts) >= MAX_CONCEPTS:
+                    break
+                if concept["key"] in by_key:
+                    continue
+                by_key[concept["key"]] = concept
+                merged_concepts.append(concept)
+
+    merged_relations: list[dict] = []
+    seen_edges: set[tuple[str, str, str]] = set()
+    for _, relations in batch_outputs:
         for relation in relations:
             if relation["source_key"] not in by_key or relation["target_key"] not in by_key:
                 continue
@@ -256,9 +280,6 @@ async def extract_payload(
                 continue
             seen_edges.add(marker)
             merged_relations.append(relation)
-
-    if failures == len(prompts):
-        raise RuntimeError("所有抽取批次均失败")
 
     valid_keys = {concept["key"] for concept in merged_concepts}
     merged_relations = [
