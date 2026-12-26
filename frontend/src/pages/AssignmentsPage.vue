@@ -1,9 +1,11 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 import {
   Camera,
   Check,
+  ChevronLeft,
+  ChevronRight,
   CircleHelp,
   Clock,
   FileUp,
@@ -12,8 +14,11 @@ import {
   PenLine,
   Plus,
   RefreshCw,
+  RotateCw,
   Upload,
   X,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-vue-next'
 import { api } from '@/api/client'
 import type {
@@ -54,25 +59,40 @@ const answers = ref<Record<string, string>>({})
 const images = ref<Record<string, string[]>>({})
 const draftSavedAt = ref('')
 const fileInput = ref<HTMLInputElement | null>(null)
+const mdFileInput = ref<HTMLInputElement | null>(null)
 const uploadingItem = ref('')
 const uploading = ref(false)
 const submission = ref<SubmissionDto | null>(null)
 const editing = ref(false)
 const submitting = ref(false)
+const submitError = ref('')
+let gradePollTimer: number | null = null
 
 const roster = ref<SubmissionRoster['items']>([])
+const missingStudents = ref<{ user_key: string; display_name: string }[]>([])
+const rosterFilter = ref<'all' | 'pending' | 'review' | 'graded' | 'missing'>('all')
 const selectedSubmission = ref<SubmissionDto | null>(null)
 const scoreDrafts = ref<Record<string, number | string>>({})
 const feedbackDrafts = ref<Record<string, string>>({})
 const overallCommentDraft = ref('')
 const savingItemId = ref('')
+const savedItemId = ref('')
 const savingComment = ref(false)
 const regrading = ref(false)
+
+/** 页内照片灯箱（支持缩放与 90° 旋转，适配手写拍照作业批改与查看） */
+const lightboxUrl = ref('')
+const lightboxZoom = ref(1)
+const lightboxRotate = ref(0)
 
 /** 教师行内编辑作业元信息（标题 / 截止 / 章节） */
 const editingMeta = ref(false)
 const savingMeta = ref(false)
 const metaForm = ref({ title: '', due: '', chapter_id: '' })
+
+/** 教师编辑草稿/未提交作业的题目列表（复用弹窗） */
+const editingDraftId = ref('')
+const confirmDeleteAsgId = ref('')
 
 const errorMsg = ref('')
 
@@ -196,9 +216,11 @@ function toLocalDatetimeInput(value?: string | null): string {
 function fmtDate(value?: string | null) {
   if (!value) return ''
   const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return ''
   const hh = String(date.getHours()).padStart(2, '0')
   const mm = String(date.getMinutes()).padStart(2, '0')
-  return `${date.getMonth() + 1} 月 ${date.getDate()} 日 ${hh}:${mm}`
+  const yearPrefix = date.getFullYear() !== new Date().getFullYear() ? `${date.getFullYear()} 年 ` : ''
+  return `${yearPrefix}${date.getMonth() + 1} 月 ${date.getDate()} 日 ${hh}:${mm}`
 }
 
 function statusLabel(row: AssignmentRow) {
@@ -257,6 +279,70 @@ const teacherStatusActionLabel = computed(() => {
   return '关闭提交'
 })
 
+const canEditItems = computed(() => {
+  if (!teacher.value || !detail.value) return false
+  return detail.value.status === 'draft' || roster.value.length === 0
+})
+
+const detailItemById = computed(() => {
+  const map: Record<string, AssignmentDetail['items'][number]> = {}
+  for (const item of detail.value?.items ?? []) map[item.id] = item
+  return map
+})
+
+const filteredRoster = computed(() => {
+  if (rosterFilter.value === 'pending') {
+    return roster.value.filter((row) => row.source === 'pending' || row.status !== 'graded')
+  }
+  if (rosterFilter.value === 'review') {
+    return roster.value.filter((row) => row.needs_review_count > 0)
+  }
+  if (rosterFilter.value === 'graded') {
+    return roster.value.filter((row) => row.status === 'graded' && row.source !== 'pending')
+  }
+  return roster.value
+})
+
+const selectedRosterIndex = computed(() =>
+  selectedSubmission.value
+    ? filteredRoster.value.findIndex((row) => row.submission_id === selectedSubmission.value?.submission_id)
+    : -1,
+)
+
+function openLightbox(url: string) {
+  lightboxUrl.value = url
+  lightboxZoom.value = 1
+  lightboxRotate.value = 0
+}
+
+function closeLightbox() {
+  lightboxUrl.value = ''
+}
+
+function stopGradePolling() {
+  if (gradePollTimer !== null) {
+    window.clearInterval(gradePollTimer)
+    gradePollTimer = null
+  }
+}
+
+function pollGradingStatus(submissionId: string, onDone: (dto: SubmissionDto) => Promise<void> | void) {
+  stopGradePolling()
+  let tries = 0
+  gradePollTimer = window.setInterval(async () => {
+    tries += 1
+    try {
+      const latest = await api.get<SubmissionDto>(`/submissions/${submissionId}`)
+      if (latest.status !== 'grading' || tries >= 45) {
+        stopGradePolling()
+        await onDone(latest)
+      }
+    } catch {
+      if (tries >= 45) stopGradePolling()
+    }
+  }, 2000)
+}
+
 function askAboutItem(item: SubmissionItemDto) {
   const missing = (item.points ?? [])
     .filter((point) => !point.hit)
@@ -305,18 +391,24 @@ async function refreshDetail() {
 async function loadRoster(id: string) {
   if (!teacher.value) return
   try {
-    roster.value = (await api.get<SubmissionRoster>(`/assignments/${id}/submissions`)).items
+    const res = await api.get<SubmissionRoster>(`/assignments/${id}/submissions`)
+    roster.value = res.items ?? []
+    missingStudents.value = res.missing_students ?? []
   } catch {
     roster.value = []
+    missingStudents.value = []
   }
 }
 
 async function open(id: string) {
   if (!id) return
+  stopGradePolling()
   currentId.value = id
   errorMsg.value = ''
+  submitError.value = ''
   editingMeta.value = false
   selectedSubmission.value = null
+  rosterFilter.value = 'all'
   draftSavedAt.value = ''
   try {
     const data = await api.get<AssignmentDetail>(`/assignments/${id}`)
@@ -336,6 +428,12 @@ async function open(id: string) {
         data.items.map((item) => item.id),
       )
     }
+    if (!teacher.value && submission.value?.status === 'grading') {
+      pollGradingStatus(submission.value.submission_id, async (latest) => {
+        submission.value = latest
+        await loadRows()
+      })
+    }
     await loadRoster(id)
   } catch (exc) {
     detail.value = null
@@ -347,31 +445,53 @@ async function submitWork() {
   const current = detail.value
   if (!current || submitting.value) return
   if (current.status !== 'published') {
-    errorMsg.value = '作业已关闭，不能再提交'
+    submitError.value = '作业已关闭，不能再提交'
+    return
+  }
+  const blankCount = current.items.filter(
+    (item) => !(answers.value[item.id] ?? '').trim() && !(images.value[item.id]?.length ?? 0),
+  ).length
+  if (blankCount === current.items.length) {
+    submitError.value = '请至少作答一题（填写文字或上传作答照片）后再提交'
+    return
+  }
+  if (blankCount > 0 && !window.confirm(`还有 ${blankCount} 道题未填写内容，确定现在提交吗？`)) {
     return
   }
   submitting.value = true
+  submitError.value = ''
   errorMsg.value = ''
   try {
-    submission.value = await api.post<SubmissionDto>(`/assignments/${current.id}/submissions`, {
-      items: current.items.map((item) => ({
-        item_id: item.id,
-        answer: answers.value[item.id] ?? '',
-        image_paths: images.value[item.id] ?? [],
-      })),
-    })
+    const result = await api.post<SubmissionDto>(
+      `/assignments/${current.id}/submissions?async_grade=true`,
+      {
+        items: current.items.map((item) => ({
+          item_id: item.id,
+          answer: answers.value[item.id] ?? '',
+          image_paths: images.value[item.id] ?? [],
+        })),
+      },
+    )
+    submission.value = result
     clearLocalDraft(current.id)
     editing.value = false
     await loadRows()
+    if (result.status === 'grading') {
+      pollGradingStatus(result.submission_id, async (latest) => {
+        submission.value = latest
+        await loadRows()
+      })
+    }
   } catch (exc) {
-    errorMsg.value = exc instanceof Error ? exc.message : '提交失败'
+    submitError.value = exc instanceof Error ? exc.message : '提交失败，请稍后重试'
   } finally {
     submitting.value = false
   }
 }
 
-/** 移动端调后置摄像头，桌面端打开本地文件选择器。 */
+/** 移动端可拍照或选相册，桌面端选本地图片，同时拦截不兼容的 HEIC 格式。 */
 function chooseImage(itemId: string) {
+  if (submitting.value) return
   uploadingItem.value = itemId
   fileInput.value?.click()
 }
@@ -381,13 +501,18 @@ async function onFilePicked(event: Event) {
   const file = input.files?.[0]
   input.value = ''
   if (!file || !uploadingItem.value) return
+  const lower = file.name.toLowerCase()
+  if (lower.endsWith('.heic') || lower.endsWith('.heif') || /heic|heif/i.test(file.type)) {
+    submitError.value = '暂不支持 iPhone HEIC 原图，请在相册中转为 JPG / PNG 后上传'
+    return
+  }
   if (file.size > 20 * 1024 * 1024) {
-    errorMsg.value = '单张图片不能超过 20MB'
+    submitError.value = '单张图片不能超过 20MB'
     return
   }
   const itemId = uploadingItem.value
   uploading.value = true
-  errorMsg.value = ''
+  submitError.value = ''
   try {
     const formData = new FormData()
     formData.append('file', file)
@@ -395,21 +520,38 @@ async function onFilePicked(event: Event) {
     images.value[itemId] = [...(images.value[itemId] ?? []), uploaded.path].slice(0, 3)
     saveLocalDraft()
   } catch (exc) {
-    errorMsg.value = exc instanceof Error ? exc.message : '图片上传失败'
+    submitError.value = exc instanceof Error ? exc.message : '图片上传失败'
   } finally {
     uploading.value = false
   }
 }
 
 function removeImage(itemId: string, index: number) {
+  if (submitting.value) return
   images.value[itemId] = (images.value[itemId] ?? []).filter((_, i) => i !== index)
   saveLocalDraft()
 }
 
 function startEditing() {
-  if (detail.value?.status !== 'published') return
+  if (!detail.value || detail.value.status !== 'published') return
+  if (submission.value?.source === 'teacher') return
   editing.value = true
-  errorMsg.value = ''
+  submitError.value = ''
+  restoreLocalDraft(
+    detail.value.id,
+    detail.value.items.map((item) => item.id),
+  )
+}
+
+function cancelEditing() {
+  if (!detail.value || !submission.value) return
+  for (const item of detail.value.items) {
+    const answered = submission.value.items.find((entry) => entry.item_id === item.id)
+    answers.value[item.id] = answered?.answer ?? ''
+    images.value[item.id] = answered?.image_urls ?? []
+  }
+  submitError.value = ''
+  editing.value = false
 }
 
 function syncSubmissionDrafts(data: SubmissionDto) {
@@ -423,13 +565,28 @@ function syncSubmissionDrafts(data: SubmissionDto) {
 }
 
 async function openSubmission(submissionId: string) {
+  stopGradePolling()
   try {
     const data = await api.get<SubmissionDto>(`/submissions/${submissionId}`)
     selectedSubmission.value = data
     syncSubmissionDrafts(data)
+    if (data.status === 'grading') {
+      pollGradingStatus(data.submission_id, async (latest) => {
+        selectedSubmission.value = latest
+        syncSubmissionDrafts(latest)
+        await loadRoster(currentId.value)
+        await Promise.all([refreshDetail(), loadRows()])
+      })
+    }
   } catch (exc) {
     errorMsg.value = exc instanceof Error ? exc.message : '读取提交失败'
   }
+}
+
+function stepSubmission(delta: number) {
+  const idx = selectedRosterIndex.value
+  const target = filteredRoster.value[idx + delta]
+  if (target) void openSubmission(target.submission_id)
 }
 
 async function saveItem(itemId: string) {
@@ -443,6 +600,10 @@ async function saveItem(itemId: string) {
       { score: Number(draftVal), feedback: feedbackDrafts.value[itemId] ?? '' },
     )
     syncSubmissionDrafts(selectedSubmission.value)
+    savedItemId.value = itemId
+    window.setTimeout(() => {
+      if (savedItemId.value === itemId) savedItemId.value = ''
+    }, 1800)
     await loadRoster(currentId.value)
     await Promise.all([refreshDetail(), loadRows()])
     if (submission.value?.submission_id === current.submission_id) {
@@ -476,17 +637,34 @@ async function saveOverallComment() {
 async function regradeSelected() {
   const current = selectedSubmission.value
   if (!current || regrading.value) return
+  const msg =
+    current.source === 'teacher'
+      ? '该份作业包含教师手工改分，重新智能批改将覆盖手工分数和评语，确认继续吗？'
+      : '确认重新触发智能批改该学生的作业吗？'
+  if (!window.confirm(msg)) return
   regrading.value = true
   errorMsg.value = ''
   try {
-    selectedSubmission.value = await api.post<SubmissionDto>(
-      `/submissions/${current.submission_id}/regrade`,
+    const res = await api.post<SubmissionDto>(
+      `/submissions/${current.submission_id}/regrade?async_grade=true`,
       {},
     )
-    syncSubmissionDrafts(selectedSubmission.value)
-    await loadRoster(currentId.value)
-    await Promise.all([refreshDetail(), loadRows()])
-    notice.value = `已重新批改 ${selectedSubmission.value.display_name || selectedSubmission.value.user_key} 的作业`
+    selectedSubmission.value = res
+    syncSubmissionDrafts(res)
+    if (res.status === 'grading') {
+      notice.value = `已提交后台重新批改 ${res.display_name || res.user_key} 的作业，完成后自动刷新`
+      pollGradingStatus(res.submission_id, async (latest) => {
+        selectedSubmission.value = latest
+        syncSubmissionDrafts(latest)
+        await loadRoster(currentId.value)
+        await Promise.all([refreshDetail(), loadRows()])
+        notice.value = `已完成重新批改：${latest.display_name || latest.user_key}`
+      })
+    } else {
+      await loadRoster(currentId.value)
+      await Promise.all([refreshDetail(), loadRows()])
+      notice.value = `已重新批改 ${res.display_name || res.user_key} 的作业`
+    }
   } catch (exc) {
     errorMsg.value = exc instanceof Error ? exc.message : '重新批改失败'
   } finally {
@@ -532,6 +710,7 @@ async function saveMeta() {
 }
 
 function openDialog() {
+  editingDraftId.value = ''
   dialogOpen.value = true
   dialogError.value = ''
   notice.value = ''
@@ -543,6 +722,46 @@ function openDialog() {
   form.value = { title: '', due: '', content: TEMPLATE }
   void loadChapters()
   void loadConcepts()
+}
+
+function openDraftItemsEditor() {
+  if (!detail.value || !canEditItems.value) return
+  editingDraftId.value = detail.value.id
+  dialogOpen.value = true
+  dialogError.value = ''
+  mode.value = 'single'
+  form.value.title = detail.value.title
+  singleForm.value = {
+    due: toLocalDatetimeInput(detail.value.due_at),
+    chapter_id: detail.value.chapter_id ?? '',
+  }
+  singleItems.value = detail.value.items.map((item) => ({
+    type: item.type || 'short',
+    stem: item.stem || '',
+    reference: item.reference || '',
+    rubricText: (item.rubric ?? []).map((p) => `${p.text}=${p.score}`).join('; '),
+    score: item.score || 10,
+    concept_id: item.concept_id ?? '',
+  }))
+  void loadChapters()
+  void loadConcepts()
+}
+
+async function onMdFilePicked(event: Event) {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  if (!file) return
+  try {
+    const text = await file.text()
+    form.value.content = text
+    if (!form.value.title.trim()) {
+      form.value.title = file.name.replace(/\.(md|txt)$/i, '')
+    }
+    dialogError.value = ''
+  } catch {
+    dialogError.value = '读取本地文件失败，请确认文件为 UTF-8 编码的 .md / .txt'
+  }
 }
 
 async function submitImport(targetStatus: 'draft' | 'published' = 'published') {
@@ -599,24 +818,65 @@ function parsePoints(text: string, score: number) {
     .filter(Boolean)
   if (!parts.length) return [{ text: '答出核心结论', score }]
   const parsed = parts.map((part) => {
-    const match = part.match(/^(.+?)=([0-9]+)$/)
-    return match ? { text: match[1].trim(), score: Number(match[2]) } : { text: part, score: 0 }
+    // 兼容英文 =/: 与中文 ＝/：，可选尾部「分」字
+    const match = part.match(/^(.+?)\s*[=＝:：]\s*(\d+)\s*分?$/)
+    return match ? { text: match[1].trim(), score: Number(match[2]), explicit: true } : { text: part, score: 0, explicit: false }
   })
-  const total = parsed.reduce((sum, point) => sum + point.score, 0)
-  if (!total) {
-    const even = Math.floor(score / parsed.length)
-    return parsed.map((point, index) => ({
-      ...point,
-      score: index === parsed.length - 1 ? score - even * (parsed.length - 1) : even,
-    }))
+  const explicitSum = parsed.reduce((sum, point) => sum + (point.explicit ? point.score : 0), 0)
+  const unscored = parsed.filter((p) => !p.explicit)
+  if (!unscored.length && explicitSum === score) {
+    return parsed.map((p) => ({ text: p.text, score: p.score }))
   }
-  const scaled = parsed.map((point) => ({
-    ...point,
-    score: Math.max(0, Math.round((point.score * score) / total)),
+  if (unscored.length === parsed.length) {
+    const even = Math.max(1, Math.floor(score / parsed.length))
+    const list = parsed.map((point) => ({ text: point.text, score: even }))
+    const diff = score - list.reduce((s, p) => s + p.score, 0)
+    list[list.length - 1].score = Math.max(1, list[list.length - 1].score + diff)
+    return list
+  }
+  // 混合标注或分值不相等时，保留所有要点并把剩余分值/比例均匀补齐，绝不静默丢弃任何要点
+  if (unscored.length > 0 && explicitSum < score) {
+    const remain = score - explicitSum
+    const share = Math.max(1, Math.floor(remain / unscored.length))
+    const filled = parsed.map((p) => ({ text: p.text, score: p.explicit ? p.score : share }))
+    const diff = score - filled.reduce((s, p) => s + p.score, 0)
+    filled[filled.length - 1].score = Math.max(1, filled[filled.length - 1].score + diff)
+    return filled
+  }
+  const baseTotal = parsed.reduce((s, p) => s + Math.max(1, p.score), 0)
+  const scaled = parsed.map((p) => ({
+    text: p.text,
+    score: Math.max(1, Math.round((Math.max(1, p.score) * score) / baseTotal)),
   }))
   const diff = score - scaled.reduce((sum, point) => sum + point.score, 0)
-  scaled[scaled.length - 1].score = Math.max(0, scaled[scaled.length - 1].score + diff)
+  scaled[scaled.length - 1].score = Math.max(1, scaled[scaled.length - 1].score + diff)
   return scaled
+}
+
+function rubricHint(row: { rubricText: string; score: number }): { text: string; warn: boolean } {
+  const score = Number(row.score) || 10
+  const parts = row.rubricText
+    .split(/[;；\n]/)
+    .map((p) => p.trim())
+    .filter(Boolean)
+  if (!parts.length) return { text: `留空时默认整题 ${score} 分按参考答案综合评分`, warn: false }
+  let explicitSum = 0
+  let unscoredCount = 0
+  for (const part of parts) {
+    const m = part.match(/^(.+?)\s*[=＝:：]\s*(\d+)\s*分?$/)
+    if (m) explicitSum += Number(m[2])
+    else unscoredCount += 1
+  }
+  if (unscoredCount === parts.length) {
+    return { text: `已识别 ${parts.length} 个要点，保存时自动均分 ${score} 分`, warn: false }
+  }
+  if (unscoredCount === 0 && explicitSum === score) {
+    return { text: `已识别 ${parts.length} 个要点，合计 ${explicitSum}/${score} 分`, warn: false }
+  }
+  return {
+    text: `当前标注合计 ${explicitSum} 分（题目满分 ${score} 分${unscoredCount ? `，另有 ${unscoredCount} 项未标分值` : ''}），保存时会自动按比例对齐至 ${score} 分`,
+    warn: true,
+  }
 }
 
 function addSingleItem() {
@@ -641,7 +901,7 @@ async function submitSingle(targetStatus: 'draft' | 'published' = 'published') {
     dialogError.value = '先填作业标题'
     return
   }
-  const scoreOf = (value: number) => Number(value) || 10
+  const scoreOf = (value: number) => Math.max(1, Number(value) || 10)
   const items = singleItems.value.map((row) => ({
     type: row.type,
     stem: row.stem.trim(),
@@ -657,6 +917,22 @@ async function submitSingle(targetStatus: 'draft' | 'published' = 'published') {
   importing.value = true
   dialogError.value = ''
   try {
+    if (editingDraftId.value) {
+      const targetId = editingDraftId.value
+      await api.patch(`/assignments/${targetId}`, {
+        title,
+        chapter_id: singleForm.value.chapter_id,
+        due_at: singleForm.value.due ? new Date(singleForm.value.due).toISOString() : '',
+        status: targetStatus,
+        items,
+      })
+      dialogOpen.value = false
+      editingDraftId.value = ''
+      notice.value = targetStatus === 'published' ? '作业题目已更新并发布给学生' : '作业草稿题目已更新'
+      await loadRows()
+      await open(targetId)
+      return
+    }
     const created = await api.post<{ id: string }>('/assignments', {
       title,
       chapter_id: singleForm.value.chapter_id || null,
@@ -672,7 +948,7 @@ async function submitSingle(targetStatus: 'draft' | 'published' = 'published') {
     await loadRows()
     await open(created.id)
   } catch (exc) {
-    dialogError.value = exc instanceof Error ? exc.message : '创建失败'
+    dialogError.value = exc instanceof Error ? exc.message : '保存失败'
   } finally {
     importing.value = false
   }
@@ -694,7 +970,11 @@ async function toggleStatus() {
 async function removeAssignment() {
   const current = detail.value
   if (!current) return
-  if (!window.confirm(`删除《${current.title}》？提交与批改记录会一并删除。`)) return
+  if (confirmDeleteAsgId.value !== current.id) {
+    confirmDeleteAsgId.value = current.id
+    return
+  }
+  confirmDeleteAsgId.value = ''
   try {
     await api.del(`/assignments/${current.id}`)
     detail.value = null
@@ -752,7 +1032,21 @@ watch(
   },
 )
 
-onMounted(boot)
+function onWindowKeydown(event: KeyboardEvent) {
+  if (event.key === 'Escape' && lightboxUrl.value) {
+    closeLightbox()
+  }
+}
+
+onMounted(() => {
+  void boot()
+  window.addEventListener('keydown', onWindowKeydown)
+})
+
+onUnmounted(() => {
+  stopGradePolling()
+  window.removeEventListener('keydown', onWindowKeydown)
+})
 </script>
 
 <template>
@@ -866,6 +1160,14 @@ onMounted(boot)
             </span>
             <template v-if="teacher">
               <button
+                v-if="canEditItems"
+                class="pill-btn h-7 border border-brand/35 bg-brand-soft/60 px-2.5 text-[10.5px] text-brand hover:border-brand/60"
+                @click="openDraftItemsEditor"
+              >
+                <Pencil :size="11" />
+                编辑题目与要点
+              </button>
+              <button
                 class="pill-btn h-7 border border-line bg-surface px-2.5 text-[10.5px] text-subink hover:border-line-strong hover:text-ink"
                 @click="editingMeta ? (editingMeta = false) : openMetaEditor()"
               >
@@ -878,7 +1180,22 @@ onMounted(boot)
               >
                 {{ teacherStatusActionLabel }}
               </button>
+              <template v-if="confirmDeleteAsgId === detail.id">
+                <button
+                  class="pill-btn h-7 bg-danger px-2.5 text-[10.5px] text-white hover:opacity-90"
+                  @click="removeAssignment"
+                >
+                  确认删除
+                </button>
+                <button
+                  class="pill-btn h-7 border border-line bg-surface px-2 text-[10.5px] text-muted hover:text-ink"
+                  @click="confirmDeleteAsgId = ''"
+                >
+                  取消
+                </button>
+              </template>
               <button
+                v-else
                 class="pill-btn h-7 border border-line bg-surface px-2.5 text-[10.5px] text-danger hover:border-danger/40"
                 @click="removeAssignment"
               >
@@ -889,14 +1206,18 @@ onMounted(boot)
               v-if="!teacher"
               class="rounded-full px-2 py-1 text-[10.5px]"
               :class="
-                isAllPending || pendingItemsCount > 0
-                  ? 'bg-warn/10 text-warn'
-                  : submission?.status === 'graded'
-                    ? 'bg-success/10 text-success'
-                    : 'bg-tint text-muted'
+                submission?.status === 'failed'
+                  ? 'bg-danger/10 text-danger'
+                  : submission?.status === 'grading' || isAllPending || pendingItemsCount > 0
+                    ? 'bg-warn/10 text-warn'
+                    : submission?.status === 'graded'
+                      ? 'bg-success/10 text-success'
+                      : 'bg-tint text-muted'
               "
             >
-              <template v-if="isAllPending">待教师批改</template>
+              <template v-if="submission?.status === 'grading'">批改中</template>
+              <template v-else-if="submission?.status === 'failed'">批改失败，请重交</template>
+              <template v-else-if="isAllPending">待教师批改</template>
               <template v-else-if="submission?.status === 'graded' && pendingItemsCount > 0">
                 {{ submission.score }}/{{ submission.graded_max_score ?? submission.max_score }} · {{ pendingItemsCount }} 题待批
               </template>
@@ -978,25 +1299,73 @@ onMounted(boot)
           </div>
 
           <div class="mt-6">
-            <div class="flex items-center justify-between">
+            <div class="flex flex-wrap items-center justify-between gap-2">
               <h3 class="text-[12.5px] font-medium">提交 {{ roster.length }}</h3>
               <span v-if="detail.stats" class="text-[10px] text-muted">
                 已批 {{ detail.stats.graded }} · 待批 {{ detail.stats.ungraded }} · 平均 {{ detail.stats.avg_score ?? '—' }}
                 <span v-if="detail.stats.needs_review" class="text-warn">· {{ detail.stats.needs_review }} 题待复核</span>
               </span>
             </div>
-            <div v-if="!roster.length" class="mt-2 text-[11px] text-muted">还没有学生提交。</div>
-            <div v-else class="mt-2 divide-y divide-line rounded-xl border border-line">
+
+            <div class="mt-2 flex flex-wrap items-center gap-1">
               <button
-                v-for="row in roster"
+                v-for="tab in [
+                  { key: 'all', label: `全部 (${roster.length})` },
+                  { key: 'pending', label: `待批 (${roster.filter((r) => r.source === 'pending' || r.status !== 'graded').length})` },
+                  { key: 'review', label: `待复核 (${roster.filter((r) => r.needs_review_count > 0).length})` },
+                  { key: 'graded', label: `已批 (${roster.filter((r) => r.status === 'graded' && r.source !== 'pending').length})` },
+                  { key: 'missing', label: `未交名单 (${missingStudents.length})` },
+                ] as const"
+                :key="tab.key"
+                type="button"
+                class="rounded-full px-2.5 py-1 text-[10px] transition-colors"
+                :class="rosterFilter === tab.key ? 'bg-ink text-canvas' : 'bg-tint text-muted hover:text-ink'"
+                @click="rosterFilter = tab.key"
+              >
+                {{ tab.label }}
+              </button>
+            </div>
+
+            <div v-if="rosterFilter === 'missing'" class="mt-2 rounded-xl border border-line p-3">
+              <p v-if="!missingStudents.length" class="text-[11px] text-success">全班学生均已提交这份作业。</p>
+              <div v-else class="flex flex-wrap gap-1.5">
+                <span
+                  v-for="stu in missingStudents"
+                  :key="stu.user_key"
+                  class="rounded-full border border-line bg-tint-soft px-2.5 py-1 text-[11px] text-subink"
+                >
+                  {{ stu.display_name }}
+                  <span class="ml-1 font-mono text-[9.5px] text-muted">{{ stu.user_key }}</span>
+                </span>
+              </div>
+            </div>
+            <div v-else-if="!filteredRoster.length" class="mt-2 text-[11px] text-muted">
+              {{ roster.length ? '当前筛选下没有匹配的提交记录。' : '还没有学生提交。' }}
+            </div>
+            <div v-else class="mt-2 divide-y divide-line overflow-hidden rounded-xl border border-line">
+              <button
+                v-for="row in filteredRoster"
                 :key="row.submission_id"
-                class="flex w-full items-center justify-between gap-3 px-3.5 py-2.5 text-left transition hover:bg-tint-soft"
+                class="flex w-full items-center justify-between gap-3 px-3.5 py-2.5 text-left transition"
+                :class="
+                  selectedSubmission?.submission_id === row.submission_id
+                    ? 'border-l-2 border-l-brand bg-brand-soft/45'
+                    : 'hover:bg-tint-soft'
+                "
                 @click="openSubmission(row.submission_id)"
               >
-                <span class="text-[11.5px] text-ink">{{ studentName(row.user_key, row.display_name) }}</span>
+                <span class="text-[11.5px] font-medium text-ink">{{ studentName(row.user_key, row.display_name) }}</span>
                 <span class="flex items-center gap-2 text-[10px] text-muted">
                   <span v-if="row.needs_review_count" class="text-warn">{{ row.needs_review_count }} 题待复核</span>
-                  <span class="font-mono">{{ row.source === 'pending' ? '待判' : `${row.score}/${row.max_score}` }}</span>
+                  <span class="font-mono">
+                    {{
+                      row.status === 'grading'
+                        ? '批改中'
+                        : row.source === 'pending'
+                          ? '待判'
+                          : `${row.score}/${row.max_score}`
+                    }}
+                  </span>
                   <span class="rounded-full bg-tint px-1.5 py-0.5">{{ SOURCE_LABEL[row.source] ?? row.source }}</span>
                 </span>
               </button>
@@ -1004,23 +1373,49 @@ onMounted(boot)
 
             <div v-if="selectedSubmission" class="mt-3 rounded-xl border border-brand/30 bg-surface p-4">
               <div class="flex flex-wrap items-center justify-between gap-2">
-                <span class="text-[12px] font-medium">
-                  {{ studentName(selectedSubmission.user_key, selectedSubmission.display_name) }} ·
-                  <template v-if="selectedSubmission.source === 'pending'">待批改</template>
-                  <template v-else>{{ selectedSubmission.score }} / {{ selectedSubmission.max_score }}</template>
-                  <span class="ml-1 text-[10px] font-normal text-muted">
-                    {{ SOURCE_LABEL[selectedSubmission.source] ?? selectedSubmission.source }}
+                <div class="flex flex-wrap items-center gap-2">
+                  <span class="text-[12px] font-medium">
+                    {{ studentName(selectedSubmission.user_key, selectedSubmission.display_name) }} ·
+                    <template v-if="selectedSubmission.status === 'grading'">后台批改中…</template>
+                    <template v-else-if="selectedSubmission.source === 'pending'">待批改</template>
+                    <template v-else>{{ selectedSubmission.score }} / {{ selectedSubmission.max_score }}</template>
+                    <span class="ml-1 text-[10px] font-normal text-muted">
+                      {{ SOURCE_LABEL[selectedSubmission.source] ?? selectedSubmission.source }}
+                    </span>
                   </span>
-                </span>
+                  <div v-if="filteredRoster.length > 1 && selectedRosterIndex >= 0" class="flex items-center gap-1">
+                    <button
+                      type="button"
+                      class="pill-btn h-6 border border-line bg-tint-soft px-2 text-[10px] text-subink hover:text-ink disabled:opacity-40"
+                      :disabled="selectedRosterIndex <= 0"
+                      @click="stepSubmission(-1)"
+                    >
+                      <ChevronLeft :size="11" />
+                      上一份
+                    </button>
+                    <span class="font-mono text-[10px] text-muted">
+                      {{ selectedRosterIndex + 1 }}/{{ filteredRoster.length }}
+                    </span>
+                    <button
+                      type="button"
+                      class="pill-btn h-6 border border-line bg-tint-soft px-2 text-[10px] text-subink hover:text-ink disabled:opacity-40"
+                      :disabled="selectedRosterIndex >= filteredRoster.length - 1"
+                      @click="stepSubmission(1)"
+                    >
+                      下一份
+                      <ChevronRight :size="11" />
+                    </button>
+                  </div>
+                </div>
                 <div class="flex items-center gap-1.5">
                   <button
                     class="pill-btn h-7 border border-line bg-tint-soft px-2.5 text-[10px] text-subink hover:border-line-strong hover:text-ink disabled:opacity-50"
-                    :disabled="regrading"
+                    :disabled="regrading || selectedSubmission.status === 'grading'"
                     @click="regradeSelected"
                   >
-                    <LoaderCircle v-if="regrading" :size="11" class="animate-spin" />
+                    <LoaderCircle v-if="regrading || selectedSubmission.status === 'grading'" :size="11" class="animate-spin" />
                     <RefreshCw v-else :size="11" />
-                    {{ regrading ? '重批中…' : '重新智能批改' }}
+                    {{ regrading || selectedSubmission.status === 'grading' ? '批改中…' : '重新智能批改' }}
                   </button>
                   <button class="grid h-6 w-6 place-items-center rounded-full text-muted hover:bg-tint" @click="selectedSubmission = null">
                     <X :size="13" />
@@ -1052,13 +1447,38 @@ onMounted(boot)
                     {{ item.source === 'pending' ? `待判 / ${item.max_score}` : `${item.score}/${item.max_score}` }}
                   </span>
                 </div>
-                <p class="mt-1 text-[10.5px] leading-relaxed text-muted">
+                <details
+                  v-if="detailItemById[item.item_id]?.reference || detailItemById[item.item_id]?.rubric?.length"
+                  class="mt-1.5 rounded-md border border-line/70 bg-tint-soft/60 px-2.5 py-1.5 text-[10.5px]"
+                >
+                  <summary class="cursor-pointer text-brand">查看参考答案与评分要点</summary>
+                  <p v-if="detailItemById[item.item_id]?.reference" class="mt-1 leading-relaxed text-subink">
+                    {{ detailItemById[item.item_id]?.reference }}
+                  </p>
+                  <div v-if="detailItemById[item.item_id]?.rubric?.length" class="mt-1 flex flex-wrap gap-1">
+                    <span
+                      v-for="pt in detailItemById[item.item_id]?.rubric ?? []"
+                      :key="pt.text"
+                      class="rounded-full bg-surface px-1.5 py-0.5 text-[9.5px] text-muted"
+                    >
+                      {{ pt.text }} {{ pt.score }}分
+                    </span>
+                  </div>
+                </details>
+                <p class="mt-1.5 text-[10.5px] leading-relaxed text-muted">
                   作答：{{ item.answer || (item.image_urls?.length ? '仅提交照片' : '（空）') }}
                 </p>
                 <div v-if="item.image_urls?.length" class="mt-1.5 flex flex-wrap gap-2">
-                  <a v-for="url in item.image_urls" :key="url" :href="url" target="_blank" rel="noreferrer">
-                    <img :src="url" class="h-16 w-16 rounded-md border border-line object-cover" alt="作答照片" />
-                  </a>
+                  <button
+                    v-for="url in item.image_urls"
+                    :key="url"
+                    type="button"
+                    class="group relative cursor-zoom-in overflow-hidden rounded-md border border-line"
+                    title="点击放大与旋转查看"
+                    @click="openLightbox(url)"
+                  >
+                    <img :src="url" class="h-16 w-16 object-cover transition group-hover:scale-105" alt="作答照片" />
+                  </button>
                 </div>
                 <p class="mt-1 text-[10.5px] leading-relaxed text-subink">{{ item.feedback }}</p>
                 <div class="mt-2 flex flex-wrap items-center gap-2">
@@ -1081,7 +1501,7 @@ onMounted(boot)
                   >
                     <LoaderCircle v-if="savingItemId === item.item_id" :size="11" class="animate-spin" />
                     <Check v-else :size="11" />
-                    保存
+                    {{ savedItemId === item.item_id ? '已保存' : '保存' }}
                   </button>
                 </div>
               </div>
@@ -1095,7 +1515,7 @@ onMounted(boot)
             <input
               ref="fileInput"
               type="file"
-              accept="image/*"
+              accept="image/jpeg,image/png,image/webp"
               class="hidden"
               @change="onFilePicked"
             />
@@ -1107,17 +1527,21 @@ onMounted(boot)
               <textarea
                 v-model="answers[item.id]"
                 rows="4"
-                class="mt-2 w-full rounded-lg border border-line bg-surface px-3 py-2 text-[12px] leading-relaxed outline-none transition focus:border-brand/60"
+                :disabled="submitting"
+                class="mt-2 w-full rounded-lg border border-line bg-surface px-3 py-2 text-[12px] leading-relaxed outline-none transition focus:border-brand/60 disabled:opacity-60"
                 placeholder="写解答，计算题写出关键步骤"
                 @input="saveLocalDraft"
               />
               <div class="mt-2 flex flex-wrap items-center gap-2">
                 <div v-for="(url, index) in images[item.id] ?? []" :key="url" class="relative">
-                  <img :src="url" class="h-16 w-16 rounded-lg border border-line object-cover" alt="作答照片" />
+                  <button type="button" class="block cursor-zoom-in" @click="openLightbox(url)">
+                    <img :src="url" class="h-16 w-16 rounded-lg border border-line object-cover" alt="作答照片" />
+                  </button>
                   <button
                     type="button"
                     aria-label="删除照片"
-                    class="absolute -right-1.5 -top-1.5 flex h-5 w-5 items-center justify-center rounded-full bg-ink text-[11px] text-canvas shadow-sm"
+                    :disabled="submitting"
+                    class="absolute -right-1.5 -top-1.5 flex h-5 w-5 items-center justify-center rounded-full bg-ink text-[11px] text-canvas shadow-sm disabled:opacity-40"
                     @click="removeImage(item.id, index)"
                   >
                     ×
@@ -1128,23 +1552,26 @@ onMounted(boot)
                   type="button"
                   class="flex h-16 items-center justify-center gap-1.5 rounded-lg border border-dashed border-line text-[10px] text-muted transition hover:border-brand/50 hover:text-subink disabled:opacity-60"
                   :class="isMobile ? 'w-16 flex-col' : 'px-3.5'"
-                  :disabled="uploading && uploadingItem === item.id"
+                  :disabled="submitting || (uploading && uploadingItem === item.id)"
                   @click="chooseImage(item.id)"
                 >
                   <LoaderCircle v-if="uploading && uploadingItem === item.id" :size="14" class="animate-spin" />
                   <Camera v-else-if="isMobile" :size="14" />
                   <Upload v-else :size="14" />
-                  {{ isMobile ? '拍照' : '上传图片' }}
+                  {{ isMobile ? '拍照/相册' : '上传图片' }}
                 </button>
               </div>
               <p class="mt-1.5 text-[10px] text-muted">
                 {{
                   visionReady
-                    ? '支持拍照或传图（最多 3 张），提交后将自动识别并初评。'
-                    : '支持拍照或传图存档（最多 3 张）；当前未开启图片自动识别，仅交照片的题将标为待教师复核。'
+                    ? '支持 JPG/PNG/WebP 照片（最多 3 张），提交后将自动识别并初评。'
+                    : '支持 JPG/PNG/WebP 照片存档（最多 3 张）；当前未开启图片自动识别，仅交照片的题将标为待教师复核。'
                 }}
               </p>
             </div>
+            <p v-if="submitError" class="rounded-lg border border-danger/30 bg-danger/8 px-3 py-2 text-[11px] text-danger">
+              {{ submitError }}
+            </p>
             <div class="flex flex-wrap items-center justify-between gap-2">
               <span class="text-[10.5px] text-muted">
                 <template v-if="submission">重新提交会覆盖上一次作答。</template>
@@ -1152,19 +1579,40 @@ onMounted(boot)
                   {{ submission ? ' · ' : '' }}草稿已自动保存（{{ draftSavedAt }}）
                 </template>
               </span>
-              <button
-                class="ml-auto flex h-9 items-center gap-1.5 rounded-lg bg-brand px-4 text-[12px] font-medium text-white transition hover:bg-[#2251d6] disabled:opacity-60"
-                :disabled="submitting"
-                @click="submitWork"
-              >
-                <LoaderCircle v-if="submitting" :size="13" class="animate-spin" />
-                {{ submitting ? '批改中' : '提交作业' }}
-              </button>
+              <div class="ml-auto flex items-center gap-2">
+                <button
+                  v-if="submission"
+                  type="button"
+                  class="pill-btn h-9 border border-line bg-surface px-3.5 text-[12px] text-subink hover:border-line-strong hover:text-ink disabled:opacity-50"
+                  :disabled="submitting"
+                  @click="cancelEditing"
+                >
+                  取消编辑
+                </button>
+                <button
+                  class="flex h-9 items-center gap-1.5 rounded-lg bg-[#2f6bff] px-4 text-[12px] font-medium text-white transition hover:bg-[#2251d6] disabled:opacity-60"
+                  :disabled="submitting"
+                  @click="submitWork"
+                >
+                  <LoaderCircle v-if="submitting" :size="13" class="animate-spin" />
+                  {{ submitting ? '提交并批改中…' : '提交作业' }}
+                </button>
+              </div>
             </div>
           </div>
 
           <template v-else-if="submission">
-            <div class="mt-4 rounded-xl border border-line bg-tint-soft p-5">
+            <div
+              v-if="submission.status === 'grading'"
+              class="mt-4 flex items-center gap-3 rounded-xl border border-brand/30 bg-brand-soft/35 p-5"
+            >
+              <LoaderCircle :size="18" class="shrink-0 animate-spin text-brand" />
+              <div>
+                <p class="text-[13px] font-medium text-ink">正在后台智能批改你的作业…</p>
+                <p class="mt-0.5 text-[11px] text-muted">包含图片识别或模型评分时约需 10–30 秒，完成后本页将自动刷新结果。</p>
+              </div>
+            </div>
+            <div v-else class="mt-4 rounded-xl border border-line bg-tint-soft p-5">
               <div class="flex flex-wrap items-center justify-between gap-2">
                 <p v-if="isAllPending" class="text-[19px] font-semibold leading-none tracking-tight text-warn">
                   待教师批改
@@ -1199,9 +1647,15 @@ onMounted(boot)
                 作答：{{ item.answer || (item.image_urls?.length ? '仅提交照片' : '（空）') }}
               </p>
               <div v-if="item.image_urls?.length" class="mt-2 flex flex-wrap gap-2">
-                <a v-for="url in item.image_urls" :key="url" :href="url" target="_blank" rel="noreferrer">
-                  <img :src="url" class="h-20 w-20 rounded-lg border border-line object-cover" alt="作答照片" />
-                </a>
+                <button
+                  v-for="url in item.image_urls"
+                  :key="url"
+                  type="button"
+                  class="cursor-zoom-in overflow-hidden rounded-lg border border-line"
+                  @click="openLightbox(url)"
+                >
+                  <img :src="url" class="h-20 w-20 object-cover" alt="作答照片" />
+                </button>
               </div>
               <p class="mt-1 text-[11px] leading-relaxed text-subink">{{ item.feedback }}</p>
               <div v-if="item.points?.length" class="mt-2 flex flex-wrap gap-1">
@@ -1251,8 +1705,11 @@ onMounted(boot)
               <span v-if="detail.status === 'closed'" class="text-[11px] text-muted">
                 作业已关闭，不可重新作答
               </span>
+              <span v-else-if="submission.source === 'teacher'" class="text-[11px] text-muted">
+                教师已完成人工批改，不可重复提交覆盖成绩
+              </span>
               <button
-                v-else
+                v-else-if="submission.status !== 'grading'"
                 class="pill-btn h-8 border border-line bg-surface text-[11px] text-subink hover:text-ink"
                 @click="startEditing"
               >
@@ -1283,13 +1740,13 @@ onMounted(boot)
     >
       <div class="max-h-[92vh] w-full max-w-[720px] overflow-y-auto rounded-2xl border border-line bg-surface p-4 shadow-2xl sm:p-5">
         <div class="flex items-center justify-between">
-          <h3 class="text-[15px] font-semibold">新建作业</h3>
+          <h3 class="text-[15px] font-semibold">{{ editingDraftId ? '编辑作业题目与要点' : '新建作业' }}</h3>
           <button class="grid h-7 w-7 place-items-center rounded-full text-muted hover:bg-tint" @click="dialogOpen = false">
             <X :size="14" />
           </button>
         </div>
 
-        <div class="mt-4 flex gap-1 rounded-lg bg-tint p-1">
+        <div v-if="!editingDraftId" class="mt-4 flex gap-1 rounded-lg bg-tint p-1">
           <button
             class="flex-1 rounded-md px-3 py-1.5 text-[11.5px] transition"
             :class="mode === 'single' ? 'bg-surface text-ink shadow-sm' : 'text-muted hover:text-ink'"
@@ -1302,7 +1759,7 @@ onMounted(boot)
             :class="mode === 'markdown' ? 'bg-surface text-ink shadow-sm' : 'text-muted hover:text-ink'"
             @click="mode = 'markdown'"
           >
-            Markdown 粘贴
+            Markdown 导入
           </button>
         </div>
 
@@ -1384,22 +1841,45 @@ onMounted(boot)
               />
               <input
                 v-model="row.rubricText"
-                placeholder="评分要点，用 ; 分隔并标分值，如 确认接收通道=4; 同步序号=3"
+                placeholder="评分要点，支持 ;/； 分隔及 =/： 标分，如 确认接收通道=4；同步序号=3"
                 class="mt-1.5 h-8 w-full rounded-lg border border-line bg-surface px-3 text-[11px] outline-none focus:border-brand/60"
               />
+              <p
+                class="mt-1 text-[10px]"
+                :class="rubricHint(row).warn ? 'text-warn' : 'text-muted'"
+              >
+                {{ rubricHint(row).text }}
+              </p>
             </div>
           </div>
           <button class="mt-2 text-[11px] text-brand hover:underline" @click="addSingleItem">+ 加一题</button>
         </template>
 
-        <label v-else class="mt-3 flex flex-col gap-1 text-[10.5px] text-muted">
-          题目（Markdown）
+        <div v-else class="mt-3 flex flex-col gap-1.5">
+          <div class="flex items-center justify-between">
+            <span class="text-[10.5px] text-muted">题目（Markdown，可直接粘贴或导入本地文件）</span>
+            <button
+              type="button"
+              class="pill-btn h-7 border border-line bg-tint-soft px-2.5 text-[10.5px] text-subink hover:border-brand/40 hover:text-brand"
+              @click="mdFileInput?.click()"
+            >
+              <Upload :size="11" />
+              导入本地 .md / .txt
+            </button>
+            <input
+              ref="mdFileInput"
+              type="file"
+              accept=".md,.txt,text/markdown,text/plain"
+              class="hidden"
+              @change="onMdFilePicked"
+            />
+          </div>
           <textarea
             v-model="form.content"
             rows="14"
             class="w-full rounded-lg border border-line bg-surface px-3 py-2 font-mono text-[11.5px] leading-relaxed text-ink outline-none focus:border-brand/60"
           />
-        </label>
+        </div>
 
         <p v-if="dialogError" class="mt-2 text-[11px] text-danger">{{ dialogError }}</p>
 
@@ -1417,15 +1897,75 @@ onMounted(boot)
               存为草稿
             </button>
             <button
-              class="flex h-9 items-center gap-1.5 rounded-lg bg-brand px-4 text-[12px] font-medium text-white transition hover:bg-[#2251d6] disabled:opacity-60"
+              class="flex h-9 items-center gap-1.5 rounded-lg bg-[#2f6bff] px-4 text-[12px] font-medium text-white transition hover:bg-[#2251d6] disabled:opacity-60"
               :disabled="importing"
               @click="mode === 'single' ? submitSingle('published') : submitImport('published')"
             >
               <LoaderCircle v-if="importing" :size="13" class="animate-spin" />
-              {{ importing ? '创建中' : '创建并发布' }}
+              {{ importing ? '保存中' : editingDraftId ? '保存并发布' : '创建并发布' }}
             </button>
           </div>
         </div>
+      </div>
+    </div>
+
+    <!-- 作答照片灯箱：支持放大缩小与 90° 旋转，适配手机竖拍/横拍手写作业 -->
+    <div
+      v-if="lightboxUrl"
+      class="fixed inset-0 z-[60] flex flex-col items-center justify-center bg-black/80 p-4 backdrop-blur-sm"
+      @click.self="closeLightbox"
+    >
+      <div class="mb-3 flex items-center gap-2 rounded-full bg-surface/90 px-3 py-1.5 text-subink shadow-lg">
+        <button
+          type="button"
+          class="icon-btn h-7 w-7"
+          aria-label="放大"
+          title="放大"
+          @click="lightboxZoom = Math.min(3, Number((lightboxZoom + 0.35).toFixed(2)))"
+        >
+          <ZoomIn :size="15" />
+        </button>
+        <button
+          type="button"
+          class="icon-btn h-7 w-7"
+          aria-label="缩小"
+          title="缩小"
+          @click="lightboxZoom = Math.max(0.5, Number((lightboxZoom - 0.35).toFixed(2)))"
+        >
+          <ZoomOut :size="15" />
+        </button>
+        <button
+          type="button"
+          class="icon-btn h-7 w-7"
+          aria-label="顺时针旋转 90 度"
+          title="旋转 90°"
+          @click="lightboxRotate = (lightboxRotate + 90) % 360"
+        >
+          <RotateCw :size="15" />
+        </button>
+        <button
+          type="button"
+          class="px-2 text-[10.5px] text-muted hover:text-ink"
+          @click="lightboxZoom = 1; lightboxRotate = 0"
+        >
+          复位
+        </button>
+        <button
+          type="button"
+          class="icon-btn h-7 w-7 text-ink"
+          aria-label="关闭大图"
+          @click="closeLightbox"
+        >
+          <X :size="16" />
+        </button>
+      </div>
+      <div class="flex max-h-[82vh] max-w-[92vw] items-center justify-center overflow-auto">
+        <img
+          :src="lightboxUrl"
+          alt="作答照片预览"
+          class="max-h-[78vh] max-w-[88vw] rounded-xl bg-surface object-contain shadow-2xl transition-transform duration-150"
+          :style="{ transform: `scale(${lightboxZoom}) rotate(${lightboxRotate}deg)` }"
+        />
       </div>
     </div>
   </div>

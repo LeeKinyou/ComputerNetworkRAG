@@ -29,8 +29,16 @@ import {
   Wrench,
   X,
 } from 'lucide-vue-next'
-import type { Artifact, CalcCard, PendingApproval, PlanItem, SourceRef, TaskStatus, TaskStep } from '@/mock/workbench'
-import { artifactLabel } from '@/mock/workbench'
+import {
+  artifactLabel,
+  type Artifact,
+  type CalcCard,
+  type PendingApproval,
+  type PlanItem,
+  type SourceRef,
+  type TaskStatus,
+  type TaskStep,
+} from '@/types/course'
 import { renderMarkdown } from '@/utils/markdown'
 import {
   ApiError,
@@ -551,6 +559,10 @@ async function loadSavedNotes() {
 
 async function saveNote(turn: ChatTurn) {
   if (!turn.answer.trim() || savingRunId.value === turn.id) return
+  if (savedRunIds.value.has(turn.id)) {
+    notify('已保存过这条笔记，可在「我的 · 我的笔记」查看')
+    return
+  }
   savingRunId.value = turn.id
   try {
     await api.post<StudyNoteDto>('/notes', {
@@ -1350,20 +1362,22 @@ function applyEvent(turn: ChatTurn, type: string, payload: RunEventPayload) {
         </div>
         <div class="flex shrink-0 items-center gap-1 rounded-full bg-tint p-0.5">
           <button
-            class="rounded-full px-2.5 py-1 text-[10.5px] transition-colors"
+            class="rounded-full px-2 py-1 text-[10.5px] transition-colors sm:px-2.5"
             :class="mode === 'rag' ? 'bg-surface text-ink shadow-sm' : 'text-muted hover:text-subink'"
             title="快速检索：直接查教材原文快速作答"
             @click="mode = 'rag'"
           >
-            快速检索
+            <span class="sm:hidden">快速</span>
+            <span class="hidden sm:inline">快速检索</span>
           </button>
           <button
-            class="rounded-full px-2.5 py-1 text-[10.5px] transition-colors"
+            class="rounded-full px-2 py-1 text-[10.5px] transition-colors sm:px-2.5"
             :class="mode === 'agent' ? 'bg-surface text-ink shadow-sm' : 'text-muted hover:text-subink'"
             title="深度智能体：支持确定性子网计算器与多步推理"
             @click="mode = 'agent'"
           >
-            深度智能体
+            <span class="sm:hidden">深度</span>
+            <span class="hidden sm:inline">深度智能体</span>
           </button>
         </div>
       </header>
@@ -1393,12 +1407,16 @@ function applyEvent(turn: ChatTurn, type: string, payload: RunEventPayload) {
           </div>
         </div>
 
-        <div v-else class="mx-auto flex w-full max-w-[800px] flex-col gap-6 pb-4">
+        <div v-else class="mx-auto flex w-full max-w-[800px] flex-col gap-5 pb-4">
           <div
             v-for="turn in activeThread.turns"
             :key="turn.id"
-            class="flex flex-col gap-3 rounded-2xl transition-colors"
-            :class="activeThread.turns.length > 1 && activeTurn?.id === turn.id ? 'ring-1 ring-brand/15 bg-tint-soft/35 p-3 -mx-3' : ''"
+            class="-mx-3 flex flex-col gap-3 rounded-2xl p-3 ring-1 transition-colors"
+            :class="
+              activeThread.turns.length > 1 && activeTurn?.id === turn.id
+                ? 'bg-tint-soft/35 ring-brand/15'
+                : 'ring-transparent'
+            "
             @click="activeTurnId = turn.id"
           >
             <div class="flex justify-end">
@@ -1499,14 +1517,32 @@ function applyEvent(turn: ChatTurn, type: string, payload: RunEventPayload) {
               </div>
 
               <template v-else>
-                <p v-if="turn.streaming" class="mt-3 whitespace-pre-wrap text-[13px] leading-[1.85] text-subink">
-                  {{ turn.streaming }}
-                </p>
-                <div v-else-if="turn.answer" class="answer-md mt-3 text-[13px] leading-[1.85] text-subink" v-html="renderMd(turn.answer)" />
+                <div
+                  v-if="turn.status === 'failed'"
+                  class="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#E36A6A]/35 bg-[#E36A6A]/8 px-3.5 py-2.5 text-[12px] text-[#E36A6A]"
+                >
+                  <span>{{ turn.answer || '这次运行失败了，可以点击重试或调整提问。' }}</span>
+                  <button
+                    type="button"
+                    class="pill-btn h-7 border border-[#E36A6A]/35 bg-surface px-2.5 text-[10.5px] text-subink hover:text-ink disabled:opacity-50"
+                    :disabled="streaming"
+                    @click.stop="ask(turn.question)"
+                  >
+                    <RefreshCw :size="11" />
+                    重新发送
+                  </button>
+                </div>
+                <div
+                  v-else-if="turn.streaming"
+                  class="answer-md mt-3 text-[13px] leading-[1.85] text-subink"
+                  v-html="renderMd(turn.streaming)"
+                />
+                <div
+                  v-else-if="turn.answer"
+                  class="answer-md mt-3 text-[13px] leading-[1.85] text-subink"
+                  v-html="renderMd(turn.answer)"
+                />
                 <p v-else class="mt-3 text-[13px] leading-[1.85] text-subink">正在读取课程资料…</p>
-                <p v-if="turn.status === 'failed'" class="mt-2 text-[10.5px] text-[#E36A6A]">
-                  这次运行失败了，可以调整提问后重试。
-                </p>
 
                 <div v-if="turn.calc" class="mt-3.5 overflow-hidden rounded-xl border border-line bg-surface">
                   <div class="flex flex-wrap items-center justify-between gap-2 border-b border-line px-4 py-2.5">
@@ -1586,7 +1622,12 @@ function applyEvent(turn: ChatTurn, type: string, payload: RunEventPayload) {
 
                 <div v-if="turn.answer && turn.status === 'done'" class="mt-3 flex flex-wrap items-center gap-1.5">
                   <button
-                    class="pill-btn h-7 border border-line bg-surface px-2.5 text-[10.5px] text-subink hover:border-line-strong disabled:opacity-50"
+                    class="pill-btn h-7 border px-2.5 text-[10.5px] disabled:opacity-50"
+                    :class="
+                      savedRunIds.has(turn.id)
+                        ? 'border-success/35 bg-success/8 text-success'
+                        : 'border-line bg-surface text-subink hover:border-line-strong'
+                    "
                     :disabled="savingRunId === turn.id"
                     @click.stop="saveNote(turn)"
                   >

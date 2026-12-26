@@ -3,6 +3,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 import {
   BookMarked,
+  Check,
   ChevronRight,
   CornerDownRight,
   FileCode2,
@@ -10,11 +11,14 @@ import {
   FileType2,
   Layers,
   Loader2,
+  Pencil,
   Presentation,
   Quote,
   RefreshCw,
+  Search,
   Upload,
   Waypoints,
+  X,
 } from 'lucide-vue-next'
 import { ApiError, api, type DocumentCitations, type DocumentGraphResult, type DocumentSummary } from '@/api/client'
 import { useAuth } from '@/composables/useAuth'
@@ -63,6 +67,10 @@ const statusTone: Record<string, string> = {
 
 const docList = ref<DocRow[]>([])
 const chapters = ref<{ id: string; title: string }[]>([])
+const searchKeyword = ref('')
+const filterChapterId = ref('')
+const isDragging = ref(false)
+const previewPanelRef = ref<HTMLElement | null>(null)
 const uploadChapterId = ref('')
 const savingChapter = ref(false)
 const selectedId = ref('')
@@ -81,10 +89,30 @@ const highlightMatched = computed(() =>
 const uploading = ref(false)
 const extractingGraph = ref(false)
 const deleting = ref(false)
+const confirmDeleteDocId = ref('')
+const renamingDocId = ref('')
+const renameDraft = ref('')
+const savingRename = ref(false)
 const loading = ref(true)
 const notice = ref('')
 const fileInput = ref<HTMLInputElement | null>(null)
 let pollTimer: number | undefined
+
+const filteredDocs = computed(() => {
+  const kw = searchKeyword.value.trim().toLowerCase()
+  return docList.value.filter((doc) => {
+    if (filterChapterId.value === '__none__' && doc.chapterId) return false
+    if (filterChapterId.value && filterChapterId.value !== '__none__' && doc.chapterId !== filterChapterId.value) {
+      return false
+    }
+    if (!kw) return true
+    return (
+      doc.title.toLowerCase().includes(kw) ||
+      doc.chapter.toLowerCase().includes(kw) ||
+      doc.type.toLowerCase().includes(kw)
+    )
+  })
+})
 
 const EMPTY_DOC: DocRow = {
   id: '',
@@ -206,6 +234,11 @@ function selectDoc(docId: string) {
     expandedChunks.value = {}
   }
   selectedId.value = docId
+  if (typeof window !== 'undefined' && window.innerWidth < 1280) {
+    window.setTimeout(() => {
+      previewPanelRef.value?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    }, 60)
+  }
 }
 
 function toggleChunkExpand(chunkId: string) {
@@ -301,10 +334,20 @@ function graphNotice(prefix: string, graph?: DocumentGraphResult): string {
   return `${prefix} 已入库；图谱未生成（${reason}）`
 }
 
-async function onFile(event: Event) {
-  const target = event.target as HTMLInputElement
-  const file = target.files?.[0]
-  if (!file) return
+const MAX_DOC_BYTES = 20 * 1024 * 1024
+const ALLOWED_EXTS = new Set(['md', 'markdown', 'txt', 'pdf', 'docx', 'pptx'])
+
+async function uploadSelectedFile(file: File) {
+  if (uploading.value) return
+  const ext = file.name.includes('.') ? file.name.split('.').pop()?.toLowerCase() ?? '' : ''
+  if (!ALLOWED_EXTS.has(ext)) {
+    notice.value = `暂不支持 .${ext || '未知'} 格式，请上传 md / txt / pdf / docx / pptx 文件。`
+    return
+  }
+  if (file.size > MAX_DOC_BYTES) {
+    notice.value = `文件「${file.name}」大小 ${(file.size / 1024 / 1024).toFixed(1)} MB，超过了 20 MB 上限。`
+    return
+  }
   uploading.value = true
   notice.value = ''
   try {
@@ -313,23 +356,54 @@ async function onFile(event: Event) {
     form.append('title', file.name.replace(/\.[^.]+$/, ''))
     form.append('async_graph', 'true')
     if (uploadChapterId.value) form.append('chapter_id', uploadChapterId.value)
-    const result = await api.upload<{ id: string; graph?: DocumentGraphResult }>(
-      `/courses/${COURSE_ID}/documents`,
-      form,
-    )
+    const result = await api.upload<{
+      id: string
+      graph?: DocumentGraphResult
+      duplicate_warning?: string | null
+    }>(`/courses/${COURSE_ID}/documents`, form)
     await loadDocs()
     if (result?.id) selectedId.value = result.id
-    notice.value = graphNotice(file.name, result?.graph)
+    const baseMsg = graphNotice(file.name, result?.graph)
+    notice.value = result?.duplicate_warning ? `${baseMsg}（提示：${result.duplicate_warning}）` : baseMsg
   } catch (error) {
     notice.value =
       error instanceof ApiError
-        ? { UNSUPPORTED_FILE_TYPE: '这个格式暂不支持', FILE_TOO_LARGE: '文件超过了 20 MB', DOCUMENT_TEXT_UNAVAILABLE: '没有读到可用的文字' }[error.code] ??
-          error.message
+        ? {
+            UNSUPPORTED_FILE_TYPE: '这个格式暂不支持',
+            FILE_TOO_LARGE: '文件超过了 20 MB',
+            DOCUMENT_TEXT_UNAVAILABLE: '没有读到可用的文字',
+            DOCUMENT_PARSE_FAILED: '文件解析失败，请确认未损坏',
+          }[error.code] ?? error.message
         : '上传失败'
   } finally {
     uploading.value = false
-    target.value = ''
   }
+}
+
+async function onFile(event: Event) {
+  const target = event.target as HTMLInputElement
+  const file = target.files?.[0]
+  if (!file) return
+  await uploadSelectedFile(file)
+  target.value = ''
+}
+
+function onDragOver(event: DragEvent) {
+  if (!isTeacher.value) return
+  event.preventDefault()
+  isDragging.value = true
+}
+
+function onDragLeave() {
+  isDragging.value = false
+}
+
+async function onDropFile(event: DragEvent) {
+  if (!isTeacher.value) return
+  event.preventDefault()
+  isDragging.value = false
+  const file = event.dataTransfer?.files?.[0]
+  if (file) await uploadSelectedFile(file)
 }
 
 async function updateChapter(event: Event) {
@@ -354,8 +428,11 @@ async function reextractGraph() {
   extractingGraph.value = true
   notice.value = ''
   try {
-    const result = await api.post<DocumentGraphResult>(`/documents/${doc.id}/graph`, {})
-    await loadDocs()
+    const result = await api.post<DocumentGraphResult>(
+      `/documents/${doc.id}/graph?async_graph=true`,
+      {},
+    )
+    await loadDocs(true)
     notice.value = graphNotice(`《${doc.title}》`, result)
   } catch (error) {
     notice.value = error instanceof ApiError ? error.message : '图谱抽取失败'
@@ -369,10 +446,38 @@ const chapterCount = computed(
   () => new Set(docList.value.map((doc) => doc.chapter).filter((item) => item !== '未挂章节')).size,
 )
 
+function startRename() {
+  const doc = selected.value
+  if (!doc.id || doc.id.startsWith('doc_seed') || !isTeacher.value) return
+  renamingDocId.value = doc.id
+  renameDraft.value = doc.title
+}
+
+async function saveRename() {
+  const doc = selected.value
+  const nextTitle = renameDraft.value.trim()
+  if (!doc.id || !nextTitle || savingRename.value) return
+  savingRename.value = true
+  try {
+    await api.patch(`/documents/${doc.id}`, { title: nextTitle })
+    renamingDocId.value = ''
+    await loadDocs(true)
+    notice.value = `已重命名为《${nextTitle}》`
+  } catch (error) {
+    notice.value = error instanceof ApiError ? error.message : '重命名失败'
+  } finally {
+    savingRename.value = false
+  }
+}
+
 async function removeSelected() {
   const doc = selected.value
   if (!doc.id || doc.id.startsWith('doc_seed')) return
-  if (!window.confirm(`删除《${doc.title}》？该文档的分块与索引会一并移除。`)) return
+  if (confirmDeleteDocId.value !== doc.id) {
+    confirmDeleteDocId.value = doc.id
+    return
+  }
+  confirmDeleteDocId.value = ''
   deleting.value = true
   notice.value = ''
   try {
@@ -389,6 +494,8 @@ async function removeSelected() {
 }
 
 watch(selectedId, () => {
+  confirmDeleteDocId.value = ''
+  renamingDocId.value = ''
   void loadChunks()
   void loadCitations()
 })
@@ -471,27 +578,66 @@ onUnmounted(() => {
       {{ notice }}
     </p>
 
-    <div class="mt-4 grid grid-cols-[minmax(0,1fr)] gap-4 xl:grid-cols-[minmax(0,1fr)_320px]">
+    <div class="mt-4 grid grid-cols-[minmax(0,1fr)] items-start gap-4 xl:grid-cols-[minmax(0,1fr)_340px]">
       <div class="flex flex-col gap-4">
         <div
           v-if="isTeacher"
-          class="flex h-[118px] cursor-pointer flex-col items-center justify-center gap-1.5 rounded-[18px] border border-dashed border-line-strong bg-surface/55 text-center transition-all duration-200 hover:border-brand/35 hover:bg-brand-soft/25"
+          class="flex h-[118px] cursor-pointer flex-col items-center justify-center gap-1.5 rounded-[18px] border border-dashed text-center transition-all duration-200"
+          :class="
+            isDragging
+              ? 'border-brand bg-brand-soft/45'
+              : 'border-line-strong bg-surface/55 hover:border-brand/35 hover:bg-brand-soft/25'
+          "
           @click="pickFile"
+          @dragover="onDragOver"
+          @dragleave="onDragLeave"
+          @drop="onDropFile"
         >
-          <Upload :size="18" class="text-muted" />
-          <p class="text-[12px] text-subink">点击选择课程文件</p>
-          <p class="text-[10px] text-muted">md / txt / docx / pdf / pptx · 单个不超过 20 MB</p>
+          <Upload :size="18" :class="isDragging ? 'text-brand' : 'text-muted'" />
+          <p class="text-[12px] text-subink">
+            {{ isDragging ? '松开鼠标即可上传入库' : '点击或拖拽课程文件到这里上传' }}
+          </p>
+          <p class="text-[10px] text-muted">支持 md / txt / docx / pdf / pptx（含表格解析）· 单个不超过 20 MB</p>
         </div>
 
         <section class="surface overflow-hidden">
-          <header class="flex items-center justify-between border-b border-line px-4 py-3 sm:px-5 sm:py-3.5">
+          <header class="flex flex-wrap items-center justify-between gap-2 border-b border-line px-4 py-3 sm:px-5 sm:py-3.5">
             <div class="flex items-center gap-2">
               <h2 class="text-[12.5px] font-medium">全部文档</h2>
               <span class="rounded-md bg-tint px-1.5 py-0.5 text-[10px] text-muted">
-                {{ docList.length }}
+                {{ filteredDocs.length }} / {{ docList.length }}
               </span>
             </div>
-            <span class="text-[10.5px] text-muted">{{ loading ? '加载中…' : '按更新时间排序' }}</span>
+            <div class="flex flex-wrap items-center gap-2">
+              <select
+                v-model="filterChapterId"
+                aria-label="按章节筛选文档"
+                class="h-7 rounded-full border border-line bg-surface px-2.5 text-[10.5px] text-subink outline-none focus:border-brand/50"
+              >
+                <option value="">全部章节</option>
+                <option value="__none__">未挂章节</option>
+                <option v-for="ch in chapters" :key="ch.id" :value="ch.id">{{ ch.title }}</option>
+              </select>
+              <div class="relative">
+                <Search :size="12" class="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-muted" />
+                <input
+                  v-model="searchKeyword"
+                  type="text"
+                  placeholder="搜文档标题"
+                  class="h-7 w-[140px] rounded-full border border-line bg-surface pl-7 pr-6 text-[10.5px] text-ink outline-none placeholder:text-muted focus:border-brand/50 sm:w-[170px]"
+                />
+                <button
+                  v-if="searchKeyword"
+                  type="button"
+                  aria-label="清空搜索"
+                  class="absolute right-2 top-1/2 -translate-y-1/2 text-muted hover:text-ink"
+                  @click="searchKeyword = ''"
+                >
+                  <X :size="11" />
+                </button>
+              </div>
+              <span class="hidden text-[10px] text-muted sm:inline">{{ loading ? '加载中…' : '按上传时间排序' }}</span>
+            </div>
           </header>
 
           <div
@@ -503,13 +649,13 @@ onUnmounted(() => {
             <span>引用</span>
             <span>质量</span>
             <span>状态</span>
-            <span>更新</span>
+            <span>上传</span>
             <span />
           </div>
 
           <ul>
             <li
-              v-for="doc in docList"
+              v-for="doc in filteredDocs"
               :key="doc.id"
               class="grid cursor-pointer grid-cols-1 items-center gap-2 border-b border-line px-4 py-3 transition-colors last:border-b-0 sm:px-5 md:grid-cols-[1fr_76px_44px_44px_48px_62px_78px_16px] md:gap-3"
               :class="selectedId === doc.id ? 'bg-brand-soft/35' : 'hover:bg-tint-soft'"
@@ -522,6 +668,12 @@ onUnmounted(() => {
                 <div class="min-w-0">
                   <div class="flex items-center gap-1.5">
                     <p class="truncate text-[12px] text-subink">{{ doc.title }}</p>
+                    <span
+                      v-if="doc.id.startsWith('doc_seed')"
+                      class="shrink-0 rounded-full bg-tint px-1.5 py-0.5 text-[9px] text-muted"
+                    >
+                      内置
+                    </span>
                     <span
                       v-if="doc.graphStatus === 'extracting'"
                       class="inline-flex shrink-0 items-center gap-1 rounded-full bg-brand-soft px-1.5 py-0.5 text-[9px] text-brand"
@@ -560,14 +712,17 @@ onUnmounted(() => {
                 :class="selectedId === doc.id ? 'text-brand' : 'text-muted'"
               />
             </li>
-            <li v-if="!loading && !docList.length" class="px-5 py-10 text-center text-[11px] text-muted">
-              还没有文档，上传一份课件试试。
+            <li v-if="!loading && !filteredDocs.length" class="px-5 py-10 text-center text-[11px] text-muted">
+              {{ docList.length ? '当前筛选条件下没有匹配的文档。' : '还没有文档，上传一份课件试试。' }}
             </li>
           </ul>
         </section>
       </div>
 
-      <section class="surface flex flex-col overflow-hidden">
+      <section
+        ref="previewPanelRef"
+        class="surface flex flex-col overflow-hidden xl:sticky xl:top-4 xl:max-h-[calc(100vh-104px)]"
+      >
         <header class="flex items-center justify-between border-b border-line px-4 py-3">
           <div class="flex items-center gap-1.5">
             <Layers :size="13" class="text-muted" />
@@ -577,7 +732,45 @@ onUnmounted(() => {
         </header>
 
         <div class="border-b border-line px-4 py-3">
-          <p class="truncate text-[11.5px] font-medium text-ink">{{ selected.title }}</p>
+          <div v-if="renamingDocId === selected.id" class="flex items-center gap-1.5">
+            <input
+              v-model="renameDraft"
+              class="h-7 min-w-0 flex-1 rounded-lg border border-brand/50 bg-surface px-2 text-[11.5px] text-ink outline-none"
+              maxlength="120"
+              @keydown.enter="saveRename"
+              @keydown.escape="renamingDocId = ''"
+            />
+            <button
+              type="button"
+              class="icon-btn h-7 w-7 text-brand"
+              :disabled="savingRename"
+              aria-label="确认重命名"
+              @click="saveRename"
+            >
+              <Check :size="13" />
+            </button>
+            <button
+              type="button"
+              class="icon-btn h-7 w-7 text-muted"
+              aria-label="取消重命名"
+              @click="renamingDocId = ''"
+            >
+              <X :size="13" />
+            </button>
+          </div>
+          <div v-else class="flex items-center justify-between gap-2">
+            <p class="truncate text-[11.5px] font-medium text-ink">{{ selected.title }}</p>
+            <button
+              v-if="isTeacher && selected.id && !selected.id.startsWith('doc_seed')"
+              type="button"
+              class="shrink-0 text-muted transition hover:text-ink"
+              title="重命名文档"
+              aria-label="重命名文档"
+              @click="startRename"
+            >
+              <Pencil :size="11.5" />
+            </button>
+          </div>
           <p class="mt-0.5 text-[9.5px] text-muted">
             {{ selected.chunkCount }} 个分块 · {{ selected.size }} · {{ selected.chapter }} ·
             <template v-if="selected.graphStatus === 'extracting'">图谱后台抽取中…</template>
@@ -749,14 +942,34 @@ onUnmounted(() => {
             <Waypoints :size="12" />
             {{ extractingGraph ? '正在抽取图谱…' : '重新抽取图谱' }}
           </button>
-          <button
+          <div
             v-if="isTeacher && selected.id && !selected.id.startsWith('doc_seed')"
-            class="pill-btn mt-2 h-8 w-full justify-center border border-line bg-tint-soft text-[10.5px] text-[#E36A6A] hover:border-[#E36A6A]/40 disabled:opacity-50"
-            :disabled="deleting"
-            @click="removeSelected"
+            class="mt-2"
           >
-            {{ deleting ? '正在删除…' : '删除这份文档' }}
-          </button>
+            <div v-if="confirmDeleteDocId === selected.id" class="flex items-center gap-1.5">
+              <button
+                class="pill-btn h-8 flex-1 justify-center bg-danger text-[10.5px] text-white hover:opacity-90 disabled:opacity-50"
+                :disabled="deleting"
+                @click="removeSelected"
+              >
+                {{ deleting ? '正在删除…' : '确认移除文档与索引' }}
+              </button>
+              <button
+                class="pill-btn h-8 border border-line bg-surface px-3 text-[10.5px] text-muted hover:text-ink"
+                @click="confirmDeleteDocId = ''"
+              >
+                取消
+              </button>
+            </div>
+            <button
+              v-else
+              class="pill-btn h-8 w-full justify-center border border-line bg-tint-soft text-[10.5px] text-[#E36A6A] hover:border-[#E36A6A]/40 disabled:opacity-50"
+              :disabled="deleting"
+              @click="removeSelected"
+            >
+              {{ deleting ? '正在删除…' : '删除这份文档' }}
+            </button>
+          </div>
         </div>
       </section>
     </div>
