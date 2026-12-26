@@ -105,7 +105,9 @@ async function loadTrend() {
 
 async function loadStudents() {
   try {
-    const result = await api.get<{ items: AnalyticsStudent[] }>('/analytics/students')
+    const result = await api.get<{ items: AnalyticsStudent[] }>(
+      `/analytics/students?days=${rangeDays.value}`,
+    )
     students.value = result.items ?? []
   } catch {
     students.value = []
@@ -175,7 +177,7 @@ async function loadScope() {
 
 onMounted(loadAll)
 watch(range, () => {
-  void Promise.all([loadOverview(), loadConcepts(), loadTrend(), loadErrorTypes()])
+  void Promise.all([loadOverview(), loadConcepts(), loadStudents(), loadTrend(), loadErrorTypes()])
 })
 
 const scopedPending = computed(
@@ -552,13 +554,13 @@ function exportCsv() {
             <li
               v-for="(q, i) in hotList"
               :key="q.q"
-              class="flex items-center gap-3 rounded-xl px-3 py-2.5 transition-colors hover:bg-tint-soft"
+              class="flex flex-wrap items-center gap-x-3 gap-y-1.5 rounded-xl px-3 py-2.5 transition-colors hover:bg-tint-soft"
             >
-              <span class="w-4 shrink-0 font-mono text-[10px] text-muted">{{ i + 1 }}</span>
-              <p class="min-w-0 flex-1 truncate text-[11.5px] text-subink">{{ q.q }}</p>
-              <span class="shrink-0 text-[10px] text-muted">{{ q.count }} 次</span>
+              <span class="w-4 shrink-0 font-mono text-[10.5px] text-muted">{{ i + 1 }}</span>
+              <p class="min-w-0 flex-1 truncate text-[12px] text-subink">{{ q.q }}</p>
+              <span class="shrink-0 text-[10.5px] text-muted">{{ q.count }} 次</span>
               <button
-                class="hidden shrink-0 rounded-full border border-line px-2 py-0.5 text-[9.5px] text-muted transition-colors hover:border-brand/40 hover:text-brand sm:inline-flex"
+                class="inline-flex shrink-0 rounded-full border border-line px-2.5 py-1 text-[10.5px] text-subink transition-colors hover:border-brand/40 hover:text-brand"
                 @click="askQuestion(q.q)"
               >
                 去问答讲解

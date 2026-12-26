@@ -1,5 +1,9 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { init, use, type ECharts } from 'echarts/core'
+import { LineChart } from 'echarts/charts'
+import { GridComponent, TooltipComponent } from 'echarts/components'
+import { CanvasRenderer } from 'echarts/renderers'
 import {
   ArrowRight,
   BookMarked,
@@ -22,8 +26,12 @@ import type {
   WrongBook,
 } from '@/api/client'
 import { useStudent } from '@/composables/useStudent'
+import { useTheme } from '@/composables/useTheme'
+
+use([LineChart, GridComponent, TooltipComponent, CanvasRenderer])
 
 const { currentKey } = useStudent()
+const { isDark } = useTheme()
 const range = ref<'week' | 'month'>('week')
 const plan = ref<LearningPlan | null>(null)
 const wrongbook = ref<WrongBook | null>(null)
@@ -32,8 +40,13 @@ const trend = ref<LearningTrend | null>(null)
 const trend30 = ref<LearningTrend | null>(null)
 const totalStats = ref<PracticeStatsDto | null>(null)
 const loadError = ref('')
+const trendChartEl = ref<HTMLDivElement | null>(null)
+let trendChartInstance: ECharts | null = null
+let trendResizeObserver: ResizeObserver | null = null
+let loadSeq = 0
 
 async function load() {
+  const seq = ++loadSeq
   const key = currentKey.value
   const uq = key ? `user_key=${key}` : ''
   const uqAmp = uq ? `&${uq}` : ''
@@ -48,6 +61,8 @@ async function load() {
     api.get<LearningTrend>(`/learning/trend?days=14${uqAmp}`),
     api.get<LearningTrend>(`/learning/trend?days=28${uqAmp}`),
   ])
+
+  if (seq !== loadSeq) return
 
   plan.value = pRes.status === 'fulfilled' ? pRes.value : null
   wrongbook.value = wRes.status === 'fulfilled' ? wRes.value : null
@@ -81,15 +96,16 @@ const scopedRate = computed(() =>
 const scopedLabel = computed(() => (range.value === 'week' ? '近 7 天练习' : '近 4 周练习'))
 
 const counts = computed(() => {
-  const c = { mastered: 0, weak: 0, new: 0 }
+  const c = { mastered: 0, normal: 0, weak: 0, new: 0 }
   for (const item of concepts.value) {
     if (item.state === 'mastered') c.mastered += 1
-    else if (item.state === 'weak' || item.state === 'normal') c.weak += 1
+    else if (item.state === 'normal') c.normal += 1
+    else if (item.state === 'weak') c.weak += 1
     else c.new += 1
   }
   return c
 })
-const total = computed(() => counts.value.mastered + counts.value.weak + counts.value.new)
+const total = computed(() => counts.value.mastered + counts.value.normal + counts.value.weak + counts.value.new)
 const pct = (n: number) => (total.value ? Math.round((n / total.value) * 100) : 0)
 
 const masteryRate = computed(() =>
@@ -144,33 +160,112 @@ const summaryText = computed(() => {
   return weak ? `${head} 当前最该补的是 ${weak}。` : `${head} 没有明显薄弱点，可以往没练过的概念推进。`
 })
 
-// 14 天正确率折线（SVG 手绘：只有这一天有作答才落点）
-const CHART_W = 320
-const CHART_H = 96
-const trendChart = computed(() => {
+const hasTrendData = computed(() => (trend.value?.items ?? []).some((item) => item.attempts > 0))
+
+function renderTrendChart() {
+  if (!hasTrendData.value || !trendChartEl.value) {
+    trendChartInstance?.dispose()
+    trendChartInstance = null
+    return
+  }
+  if (!trendChartInstance) {
+    trendChartInstance = init(trendChartEl.value)
+    if (!trendResizeObserver) {
+      trendResizeObserver = new ResizeObserver(() => trendChartInstance?.resize())
+      trendResizeObserver.observe(trendChartEl.value)
+    }
+  }
   const items = trend.value?.items ?? []
-  const padX = 10
-  const padTop = 12
-  const padBottom = 18
-  const stepX = (CHART_W - padX * 2) / Math.max(items.length - 1, 1)
-  const yFor = (rate: number) => padTop + (CHART_H - padTop - padBottom) * (1 - rate / 100)
-  const dots = items.map((item, index) => ({
-    x: padX + index * stepX,
-    y: yFor(item.rate),
-    rate: item.rate,
-    attempts: item.attempts,
-  }))
-  const active = dots.filter((dot) => dot.attempts > 0)
-  if (!active.length) return { line: '', area: '', dots: [] as typeof dots }
-  const line = active.map((dot) => `${dot.x.toFixed(1)},${dot.y.toFixed(1)}`).join(' ')
-  const area =
-    `M ${active[0].x.toFixed(1)} ${CHART_H - padBottom} ` +
-    active.map((dot) => `L ${dot.x.toFixed(1)} ${dot.y.toFixed(1)}`).join(' ') +
-    ` L ${active[active.length - 1].x.toFixed(1)} ${CHART_H - padBottom} Z`
-  return { line, area, dots: active }
+  const labels = items.map((item) => {
+    const [, m, d] = item.date.split('-')
+    return `${Number(m)}/${Number(d)}`
+  })
+  const values = items.map((item) => (item.attempts > 0 ? item.rate : null))
+  const dark = isDark.value
+  const lineColor = dark ? '#7BA2FF' : '#2F6BFF'
+  const areaTop = dark ? 'rgba(123, 162, 255, 0.24)' : 'rgba(47, 107, 255, 0.16)'
+  const areaBottom = dark ? 'rgba(123, 162, 255, 0.01)' : 'rgba(47, 107, 255, 0.01)'
+  const gridLine = dark ? 'rgba(255,255,255,0.08)' : 'rgba(17,19,24,0.07)'
+  const axisText = dark ? '#9AA1AD' : '#7B828F'
+
+  trendChartInstance.setOption(
+    {
+      backgroundColor: 'transparent',
+      animationDuration: 360,
+      grid: { left: 36, right: 12, top: 14, bottom: 22 },
+      tooltip: {
+        trigger: 'axis',
+        backgroundColor: dark ? 'rgba(19,21,25,0.95)' : 'rgba(255,255,255,0.97)',
+        borderColor: dark ? '#2a2d35' : '#e7e8ee',
+        borderWidth: 1,
+        textStyle: { color: dark ? '#f2f3f5' : '#111318', fontSize: 11.5 },
+        formatter: (params: unknown) => {
+          const list = Array.isArray(params) ? params : [params]
+          const first = list[0] as { dataIndex?: number } | undefined
+          const idx = first?.dataIndex ?? -1
+          const row = items[idx]
+          if (!row) return ''
+          if (!row.attempts) return `${row.date}<br/>当天无练习记录`
+          return `${row.date}<br/>正确率 <strong>${row.rate}%</strong> · 作答 ${row.attempts} 题`
+        },
+      },
+      xAxis: {
+        type: 'category',
+        data: labels,
+        boundaryGap: false,
+        axisLine: { lineStyle: { color: gridLine } },
+        axisTick: { show: false },
+        axisLabel: { color: axisText, fontSize: 10, interval: 2 },
+      },
+      yAxis: {
+        type: 'value',
+        min: 0,
+        max: 100,
+        interval: 50,
+        splitLine: { lineStyle: { color: gridLine, type: 'dashed' } },
+        axisLabel: { color: axisText, fontSize: 10, formatter: '{value}%' },
+      },
+      series: [
+        {
+          type: 'line',
+          data: values,
+          connectNulls: true,
+          smooth: 0.25,
+          showSymbol: true,
+          symbol: 'circle',
+          symbolSize: 6,
+          itemStyle: { color: lineColor, borderColor: dark ? '#14161b' : '#ffffff', borderWidth: 1.5 },
+          lineStyle: { color: lineColor, width: 2 },
+          areaStyle: {
+            color: {
+              type: 'linear',
+              x: 0,
+              y: 0,
+              x2: 0,
+              y2: 1,
+              colorStops: [
+                { offset: 0, color: areaTop },
+                { offset: 1, color: areaBottom },
+              ],
+            },
+          },
+        },
+      ],
+    },
+    true,
+  )
+}
+
+watch([trend, isDark], () => {
+  void nextTick(renderTrendChart)
 })
 
-const hasTrendData = computed(() => (trend.value?.items ?? []).some((item) => item.attempts > 0))
+onBeforeUnmount(() => {
+  trendResizeObserver?.disconnect()
+  trendResizeObserver = null
+  trendChartInstance?.dispose()
+  trendChartInstance = null
+})
 const deltaLabel = computed(() => {
   if (!trend.value) return ''
   const delta = trend.value.rate_delta
@@ -309,21 +404,26 @@ function retry(conceptId: string | null) {
             </div>
             <template v-else>
               <div class="flex h-2.5 overflow-hidden rounded-full bg-tint">
-                <div class="h-full bg-success/70" :style="{ width: pct(counts.mastered) + '%' }" />
-                <div class="h-full bg-warn/75" :style="{ width: pct(counts.weak) + '%' }" />
-                <div class="h-full bg-[#9AA6BE]/70" :style="{ width: pct(counts.new) + '%' }" />
+                <div class="h-full bg-success/75" :style="{ width: pct(counts.mastered) + '%' }" />
+                <div class="h-full bg-brand/70" :style="{ width: pct(counts.normal) + '%' }" />
+                <div class="h-full bg-warn/80" :style="{ width: pct(counts.weak) + '%' }" />
+                <div class="h-full bg-[#9AA6BE]/65" :style="{ width: pct(counts.new) + '%' }" />
               </div>
-              <div class="mt-3 flex flex-wrap items-center gap-x-5 gap-y-1.5 text-[10px]">
+              <div class="mt-3 flex flex-wrap items-center gap-x-5 gap-y-1.5 text-[10.5px]">
                 <span class="flex items-center gap-1.5 text-subink">
-                  <span class="h-2 w-2 rounded-full bg-success/70" />
+                  <span class="h-2 w-2 rounded-full bg-success/75" />
                   已掌握 {{ counts.mastered }} · {{ pct(counts.mastered) }}%
                 </span>
                 <span class="flex items-center gap-1.5 text-subink">
-                  <span class="h-2 w-2 rounded-full bg-warn/75" />
-                  薄弱或一般 {{ counts.weak }} · {{ pct(counts.weak) }}%
+                  <span class="h-2 w-2 rounded-full bg-brand/70" />
+                  一般 {{ counts.normal }} · {{ pct(counts.normal) }}%
                 </span>
                 <span class="flex items-center gap-1.5 text-subink">
-                  <span class="h-2 w-2 rounded-full bg-[#9AA6BE]/70" />
+                  <span class="h-2 w-2 rounded-full bg-warn/80" />
+                  薄弱 {{ counts.weak }} · {{ pct(counts.weak) }}%
+                </span>
+                <span class="flex items-center gap-1.5 text-subink">
+                  <span class="h-2 w-2 rounded-full bg-[#9AA6BE]/65" />
                   未练 {{ counts.new }} · {{ pct(counts.new) }}%
                 </span>
               </div>
@@ -393,32 +493,10 @@ function retry(conceptId: string | null) {
                   上周 {{ trend?.last_week.rate ?? 0 }}% · {{ trend?.last_week.attempts ?? 0 }} 题
                 </p>
               </div>
-              <svg viewBox="0 0 320 96" preserveAspectRatio="none" class="mt-2 h-[96px] w-full">
-                <path :d="trendChart.area" fill="rgba(37, 99, 235, 0.09)" />
-                <polyline
-                  :points="trendChart.line"
-                  fill="none"
-                  stroke="#2563EB"
-                  stroke-width="1.6"
-                  stroke-linejoin="round"
-                  vector-effect="non-scaling-stroke"
-                />
-                <line
-                  v-for="(dot, i) in trendChart.dots"
-                  :key="i"
-                  :x1="dot.x"
-                  :x2="dot.x"
-                  :y1="dot.y - 2.5"
-                  :y2="dot.y + 2.5"
-                  stroke="#2563EB"
-                  stroke-width="1.4"
-                  vector-effect="non-scaling-stroke"
-                />
-              </svg>
-              <div class="flex items-center justify-between text-[8.5px] text-muted">
-                <span>14 天前</span>
-                <span>只有当天有作答才落点</span>
-                <span>今天</span>
+              <div ref="trendChartEl" class="mt-3 h-[148px] w-full" />
+              <div class="mt-1 flex items-center justify-between text-[10px] text-muted">
+                <span>鼠标悬停可看每日正确率与题量</span>
+                <span>无练习日期自动跳过连线</span>
               </div>
             </template>
           </div>

@@ -4,9 +4,9 @@ import { init, use, type ECharts } from 'echarts/core'
 import { GraphChart } from 'echarts/charts'
 import { TooltipComponent } from 'echarts/components'
 import { CanvasRenderer } from 'echarts/renderers'
+import { Minus, Plus, RotateCcw } from 'lucide-vue-next'
 import { useTheme } from '@/composables/useTheme'
-import type { GraphLink, GraphNode } from '@/mock/data'
-import { masteryLabel, type Mastery } from '@/mock/workbench'
+import { masteryLabel, type GraphLink, type GraphNode, type Mastery } from '@/types/course'
 
 use([GraphChart, TooltipComponent, CanvasRenderer])
 
@@ -39,15 +39,32 @@ const { isDark } = useTheme()
 /** 画布四周留白比例：外面这一圈留给标签和缩放操作。 */
 const MARGIN = 0.09
 
-/** 章节色做节点填充：同一章的节点成簇也就同色，一眼能看出六个知识块。 */
-const CHAPTER_TONES = ['#5B7BD5', '#4C9AA8', '#7C6BC4', '#C08A4E', '#5F9E78', '#B06A72']
+/** 章节/分组色做节点填充：扩展到 10 组区分色，超过 6 章或含文档分组时不撞色。 */
+const CHAPTER_TONES = [
+  '#5B7BD5',
+  '#4C9AA8',
+  '#7C6BC4',
+  '#C08A4E',
+  '#5F9E78',
+  '#B06A72',
+  '#4F83B8',
+  '#9A72B8',
+  '#7B9A58',
+  '#C2765A',
+]
 
-/** 掌握度只做描边，不再和章节抢填充色；两个颜色都比章节色更深更艳，任何底色上都分得清。 */
+/** 掌握度只做描边，不再和章节抢填充色；未学也补浅灰描边与图例一致。 */
 const MASTERY_RING: Record<Mastery, string> = {
   mastered: '#1E7A55',
   normal: '#3B71E8',
   weak: '#E2622B',
-  new: '',
+  new: '#B9C3D4',
+}
+
+const NODE_SYMBOL: Record<string, string> = {
+  module: 'roundRect',
+  topic: 'diamond',
+  concept: 'circle',
 }
 
 const NODE_KIND_LABEL: Record<string, string> = {
@@ -145,14 +162,37 @@ interface Layout {
   labels: Record<string, LabelPlacement>
 }
 
-/** 力导向网状布局：同一章的节点互相靠拢、不同章互相排斥，最后收敛成六团彼此相连的岛。
- *  纯函数、无随机数，同一个数据每次算出来的图形完全一致，截图和演示都不会跳。 */
-function computeLayout(fontSize: number, labelCap: number, labelOrder: string[]): Layout {
-  const nodes = props.nodes
-  if (!nodes.length) return { positions: {}, radius: {}, labels: {} }
+interface GeometryCache {
+  key: string
+  w: number
+  h: number
+  positions: Record<string, [number, number]>
+  radius: Record<string, number>
+}
 
+let geometryCache: GeometryCache | null = null
+const currentZoom = ref(1)
+
+function geometryKey(w: number, h: number): string {
+  const nKey = props.nodes.map((n) => `${n.id}:${n.category}:${n.value ?? 2}`).join('|')
+  const lKey = props.links.map((l) => `${l.source}>${l.target}:${l.kind ?? ''}`).join('|')
+  return `${Math.round(w)}x${Math.round(h)}::${laneCount.value}::${nKey}::${lKey}`
+}
+
+/** 力导向网状布局（带几何缓存）：仅在节点/关系/画布尺寸变化时计算 360 轮坐标，点选节点或更新掌握度不再抖动。 */
+function computeGeometry(): GeometryCache {
+  const nodes = props.nodes
   const w = Math.max(320, size.value.w || 900)
   const h = Math.max(260, size.value.h || 600)
+  const key = geometryKey(w, h)
+  if (geometryCache && geometryCache.key === key) {
+    return geometryCache
+  }
+  if (!nodes.length) {
+    geometryCache = { key, w, h, positions: {}, radius: {} }
+    return geometryCache
+  }
+
   const n = nodes.length
   const chapters = laneCount.value
   const columnOf = (node: GraphNodeView) => Math.min(chapters - 1, Math.max(0, Number(node.category) || 0))
@@ -170,8 +210,6 @@ function computeLayout(fontSize: number, labelCap: number, labelOrder: string[])
   const boxH = h * (1 - 2 * MARGIN)
   const ideal = Math.sqrt((boxW * boxH) / n) * 0.66
 
-  // 六个章节中心按两行三列铺开（再加一点固定偏移，避免看起来像表格），
-  // 比环形排布更填满画布，中间不会留一个大空洞
   const cols = Math.min(3, chapters)
   const rows = Math.ceil(chapters / cols)
   const centers = Array.from({ length: chapters }, (_, c) => {
@@ -213,7 +251,6 @@ function computeLayout(fontSize: number, labelCap: number, labelOrder: string[])
     dispY.fill(0)
     const temperature = Math.min(boxW, boxH) * 0.09 * (1 - it / iterations) + 0.6
 
-    // 节点互斥：节点越多、度数越大，整张网越松
     for (let i = 0; i < n; i++) {
       for (let j = i + 1; j < n; j++) {
         let dx = xs[i] - xs[j]
@@ -235,7 +272,6 @@ function computeLayout(fontSize: number, labelCap: number, labelOrder: string[])
       }
     }
 
-    // 关系引力：包含最强（拉成章团），先修次之（连成路径），关联最弱（只做牵引）
     for (const link of edges) {
       const dx = xs[link.s] - xs[link.t]
       const dy = ys[link.s] - ys[link.t]
@@ -249,14 +285,12 @@ function computeLayout(fontSize: number, labelCap: number, labelOrder: string[])
       dispY[link.t] += dy * force
     }
 
-    // 章节向心力 + 软边界：既保证六团不散开，也不让任何节点飞出画布
     const padX = w * 0.05
     const padY = h * 0.05
     for (let i = 0; i < n; i++) {
       const center = centers[columnOf(nodes[i])]
       dispX[i] += (center.x - xs[i]) * 0.3
       dispY[i] += (center.y - ys[i]) * 0.3
-      // 整体向画布中心的轻微引力，把各团之间过大的空隙收住
       dispX[i] += (w / 2 - xs[i]) * 0.03
       dispY[i] += (h / 2 - ys[i]) * 0.03
       if (xs[i] < padX) dispX[i] += (padX - xs[i]) * 0.9
@@ -293,7 +327,6 @@ function computeLayout(fontSize: number, labelCap: number, labelOrder: string[])
     }
   }
 
-  // 先归一化，再按真实半径推开重叠，最后再归一化一次，保证圆点之间始终留有缝
   fit()
   for (let pass = 0; pass < 28; pass++) {
     for (let i = 0; i < n; i++) {
@@ -318,33 +351,57 @@ function computeLayout(fontSize: number, labelCap: number, labelOrder: string[])
   }
   fit()
 
-  // 标签自己排位：右→左→上→下依次试，压到别的字或别的圆点就换一边，四处都放不下就先不显示。
-  // 必须自己算，ECharts 的 hideOverlap 只比较标签框，管不住标签压在圆点上的情况。
+  const positions: Record<string, [number, number]> = {}
+  nodes.forEach((node, i) => {
+    positions[node.id] = [xs[i], ys[i]]
+  })
+  geometryCache = { key, w, h, positions, radius }
+  return geometryCache
+}
+
+function computeLayout(fontSize: number, labelCap: number, labelOrder: string[]): Layout {
+  const geom = computeGeometry()
+  const nodes = props.nodes
+  if (!nodes.length) return { positions: {}, radius: {}, labels: {} }
+
+  const { w, h, positions, radius } = geom
+  const byId = new Map(nodes.map((node) => [node.id, node]))
+
   const labels: Record<string, LabelPlacement> = {}
   const placed: { x0: number; y0: number; x1: number; y1: number }[] = []
   const lineH = fontSize * 1.32
   const overlapsLabel = (rect: { x0: number; y0: number; x1: number; y1: number }) =>
     placed.some((other) => !(rect.x1 < other.x0 || rect.x0 > other.x1 || rect.y1 < other.y0 || rect.y0 > other.y1))
   const overlapsNode = (rect: { x0: number; y0: number; x1: number; y1: number }) =>
-    nodes.some((node, i) => {
-      const cx = Math.min(Math.max(xs[i] + w / 2, rect.x0), rect.x1)
-      const cy = Math.min(Math.max(ys[i] + h / 2, rect.y0), rect.y1)
-      return Math.hypot(xs[i] + w / 2 - cx, ys[i] + h / 2 - cy) < radius[node.id] + 2.5
+    nodes.some((node) => {
+      const pos = positions[node.id] ?? [0, 0]
+      const cx = Math.min(Math.max(pos[0] + w / 2, rect.x0), rect.x1)
+      const cy = Math.min(Math.max(pos[1] + h / 2, rect.y0), rect.y1)
+      return Math.hypot(pos[0] + w / 2 - cx, pos[1] + h / 2 - cy) < (radius[node.id] ?? 10) + 2.5
     })
 
   for (const id of labelOrder) {
-    const i = index.get(id)
-    if (i === undefined) continue
-    const ax = xs[i] + w / 2
-    const ay = ys[i] + h / 2
-    const r = radius[id]
-    const width = Math.min(measure(nodes[i].name, fontSize), labelCap)
-    const candidates: { pos: LabelPos; x0: number; y0: number }[] = [
-      { pos: 'right', x0: ax + r + 5, y0: ay - lineH / 2 },
-      { pos: 'left', x0: ax - r - 5 - width, y0: ay - lineH / 2 },
-      { pos: 'top', x0: ax - width / 2, y0: ay - r - 5 - lineH },
-      { pos: 'bottom', x0: ax - width / 2, y0: ay + r + 5 },
-    ]
+    const node = byId.get(id)
+    const pos = positions[id]
+    if (!node || !pos) continue
+    const ax = pos[0] + w / 2
+    const ay = pos[1] + h / 2
+    const r = radius[id] ?? 10
+    const width = Math.min(measure(node.name, fontSize), labelCap)
+    const candidates: { pos: LabelPos; x0: number; y0: number }[] =
+      ax > w * 0.72
+        ? [
+            { pos: 'left', x0: ax - r - 5 - width, y0: ay - lineH / 2 },
+            { pos: 'top', x0: ax - width / 2, y0: ay - r - 5 - lineH },
+            { pos: 'bottom', x0: ax - width / 2, y0: ay + r + 5 },
+            { pos: 'right', x0: ax + r + 5, y0: ay - lineH / 2 },
+          ]
+        : [
+            { pos: 'right', x0: ax + r + 5, y0: ay - lineH / 2 },
+            { pos: 'left', x0: ax - r - 5 - width, y0: ay - lineH / 2 },
+            { pos: 'top', x0: ax - width / 2, y0: ay - r - 5 - lineH },
+            { pos: 'bottom', x0: ax - width / 2, y0: ay + r + 5 },
+          ]
     let done = false
     for (const cand of candidates) {
       const rect = { x0: cand.x0, y0: cand.y0, x1: cand.x0 + width, y1: cand.y0 + lineH }
@@ -357,26 +414,27 @@ function computeLayout(fontSize: number, labelCap: number, labelOrder: string[])
     }
     if (!done) {
       const force = id === props.selectedId
-      labels[id] = { show: force, pos: 'right' }
-      if (force) placed.push({ x0: ax + r + 5, y0: ay - lineH / 2, x1: ax + r + 5 + width, y1: ay + lineH / 2 })
+      const fallbackPos: LabelPos = ax > w * 0.72 ? 'left' : 'right'
+      labels[id] = { show: force, pos: fallbackPos }
+      if (force) {
+        const x0 = fallbackPos === 'left' ? ax - r - 5 - width : ax + r + 5
+        placed.push({ x0, y0: ay - lineH / 2, x1: x0 + width, y1: ay + lineH / 2 })
+      }
     }
   }
 
-  const positions: Record<string, [number, number]> = {}
-  nodes.forEach((node, i) => {
-    positions[node.id] = [xs[i], ys[i]]
-  })
   return { positions, radius, labels }
 }
 
-function buildOption() {
+function buildOption(preserveView = false) {
   const t = theme.value
   const dark = isDark.value || Boolean(props.forceDark)
   const compact = (size.value.w || 900) < 620
   const fontSize = compact ? 9.5 : 10.5
   const labelCap = compact ? 84 : 100
 
-  // 每章度数最高的几个概念挂常驻标签，其余靠悬停与右栏；顺序决定抢位置的优先级
+  // 节点数 <= 20（如筛选到单章）时放开常驻标签上限，避免视野很空却只标 4 个点
+  const perLaneLimit = props.nodes.length <= 20 ? (compact ? 10 : 20) : compact ? 2 : 4
   const labelled: GraphNodeView[] = []
   const perLane: Record<number, GraphNodeView[]> = {}
   for (const node of props.nodes) {
@@ -384,7 +442,7 @@ function buildOption() {
     ;(perLane[key] ??= []).push(node)
   }
   for (const list of Object.values(perLane)) {
-    labelled.push(...[...list].sort((a, b) => (b.value ?? 0) - (a.value ?? 0)).slice(0, compact ? 2 : 4))
+    labelled.push(...[...list].sort((a, b) => (b.value ?? 0) - (a.value ?? 0)).slice(0, perLaneLimit))
   }
   const labelOrder = labelled
     .sort((a, b) => (b.value ?? 0) - (a.value ?? 0))
@@ -392,6 +450,17 @@ function buildOption() {
   if (props.selectedId) labelOrder.unshift(props.selectedId)
 
   const layout = computeLayout(fontSize, labelCap, labelOrder)
+
+  let savedZoom = 1
+  let savedCenter: [number, number] | undefined
+  if (preserveView && chart) {
+    const prev = chart.getOption() as { series?: { zoom?: number; center?: [number, number] }[] }
+    const s0 = prev?.series?.[0]
+    if (typeof s0?.zoom === 'number') savedZoom = s0.zoom
+    if (Array.isArray(s0?.center) && s0.center.length === 2) savedCenter = s0.center
+  } else {
+    currentZoom.value = 1
+  }
 
   return {
     backgroundColor: 'transparent',
@@ -430,13 +499,14 @@ function buildOption() {
       {
         type: 'graph',
         layout: 'none',
-        // 不做漫游：位置是算好的定图，拖动后一点节点就会跳回原位，演示时反而出戏
-        roam: false,
+        // 开启自由缩放和平移，并配合缓存几何坐标与缩放保留，点击节点不会弹回原位
+        roam: true,
         draggable: false,
         cursor: 'pointer',
         categories: props.categories,
-        zoom: 1,
-        scaleLimit: { min: 0.7, max: 2.4 },
+        zoom: savedZoom,
+        ...(savedCenter ? { center: savedCenter } : {}),
+        scaleLimit: { min: 0.55, max: 3 },
         data: props.nodes.map((node) => {
           const position = layout.positions[node.id] ?? [0, 0]
           const active = !focus.value || focus.value.has(node.id)
@@ -446,8 +516,15 @@ function buildOption() {
           const trackable = kind === 'concept' && questionCount > 0
           const mastery = trackable ? masteryOf(node.id) : 'new'
           const tone = CHAPTER_TONES[Math.min(laneCount.value - 1, Math.max(0, Number(node.category) || 0)) % CHAPTER_TONES.length]
-          const ring = trackable ? MASTERY_RING[mastery] : ''
+          const ring = trackable
+            ? mastery === 'new'
+              ? dark
+                ? '#535D70'
+                : MASTERY_RING.new
+              : MASTERY_RING[mastery]
+            : ''
           const radius = layout.radius[node.id] ?? 12
+          const borderColor = isSelected ? (trackable && mastery !== 'new' ? ring : t.accent) : ring
           return {
             id: node.id,
             name: node.name,
@@ -455,6 +532,7 @@ function buildOption() {
             category: node.category,
             x: position[0],
             y: position[1],
+            symbol: NODE_SYMBOL[kind] ?? 'circle',
             symbolSize: radius * 2,
             itemStyle: {
               color: {
@@ -472,11 +550,10 @@ function buildOption() {
                       { offset: 1, color: shade(tone, 0.28) },
                     ],
               },
-              borderColor: isSelected ? t.accent : ring,
-              borderWidth: isSelected ? 3 : trackable && mastery !== 'new' ? 2.2 : 0,
-              shadowBlur: isSelected ? 20 : trackable && mastery === 'weak' ? 13 : 0,
-              shadowColor: isSelected ? 'rgba(47,107,255,0.4)' : 'rgba(226,98,43,0.45)',
-              // 选中只做轻微压暗：整张网始终是全色的，不然一进页面就像蒙了层雾
+              borderColor,
+              borderWidth: isSelected ? 3.4 : trackable ? (mastery === 'new' ? 1.5 : 2.3) : 0,
+              shadowBlur: isSelected ? 22 : trackable && mastery === 'weak' ? 13 : 0,
+              shadowColor: isSelected ? 'rgba(47,107,255,0.5)' : 'rgba(226,98,43,0.45)',
               opacity: active ? 1 : 0.62,
             },
             label: {
@@ -530,19 +607,40 @@ function buildOption() {
   }
 }
 
-function redraw() {
+function redraw(preserveView = true) {
   if (!chart) return
-  chart.setOption(buildOption(), true)
+  chart.setOption(buildOption(preserveView), true)
+}
+
+function zoomBy(factor: number) {
+  if (!chart) return
+  const prev = chart.getOption() as { series?: { zoom?: number }[] }
+  const cur = typeof prev?.series?.[0]?.zoom === 'number' ? prev.series[0].zoom : currentZoom.value
+  const next = Math.min(3, Math.max(0.55, Number((cur * factor).toFixed(2))))
+  currentZoom.value = next
+  chart.setOption({ series: [{ zoom: next }] })
+}
+
+function resetView() {
+  if (!chart) return
+  currentZoom.value = 1
+  redraw(false)
 }
 
 onMounted(() => {
   if (!el.value) return
   size.value = { w: el.value.clientWidth, h: el.value.clientHeight }
   chart = init(el.value)
-  chart.setOption(buildOption())
+  chart.setOption(buildOption(false))
   chart.on('click', (params) => {
     const p = params as unknown as { dataType?: string; data?: { id?: string } }
     if (p.dataType === 'node' && p.data?.id) emit('select', p.data.id)
+  })
+  chart.on('graphroam', (params) => {
+    const p = params as unknown as { zoom?: number }
+    if (typeof p.zoom === 'number') {
+      currentZoom.value = Math.min(3, Math.max(0.55, currentZoom.value * p.zoom))
+    }
   })
   observer = new ResizeObserver(() => {
     if (rafId) return
@@ -558,8 +656,7 @@ onMounted(() => {
       }
       size.value = { w, h }
       chart.resize()
-      // 位置是按画布尺寸算出来的，尺寸一变就得重跑布局
-      redraw()
+      redraw(false)
     })
   })
   observer.observe(el.value)
@@ -567,16 +664,20 @@ onMounted(() => {
 
 watch(
   () => props.selectedId,
-  () => redraw(),
+  () => redraw(true),
 )
 
-// 图谱是异步加载的：节点/关系/掌握度回填后必须重绘，否则画布一直停留在内置示意数据
 watch(
-  () => [props.nodes, props.links, props.mastery] as const,
-  () => redraw(),
+  () => [props.nodes, props.links] as const,
+  () => redraw(false),
 )
 
-watch([isDark, () => props.forceDark], () => redraw())
+watch(
+  () => props.mastery,
+  () => redraw(true),
+)
+
+watch([isDark, () => props.forceDark], () => redraw(true))
 
 onBeforeUnmount(() => {
   if (rafId) cancelAnimationFrame(rafId)
@@ -587,5 +688,38 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div ref="el" class="h-full w-full" />
+  <div class="relative h-full w-full">
+    <div ref="el" class="h-full w-full" />
+    <div
+      class="absolute right-3 top-3 z-10 flex items-center gap-1 rounded-full border border-line bg-surface/85 p-1 text-subink shadow-[0_8px_24px_-16px_rgba(16,24,40,0.28)] backdrop-blur-xl"
+    >
+      <button
+        type="button"
+        aria-label="放大图谱"
+        title="放大（也可滚轮缩放）"
+        class="grid h-6 w-6 place-items-center rounded-full transition-colors hover:bg-tint hover:text-ink"
+        @click="zoomBy(1.25)"
+      >
+        <Plus :size="12" />
+      </button>
+      <button
+        type="button"
+        aria-label="缩小图谱"
+        title="缩小"
+        class="grid h-6 w-6 place-items-center rounded-full transition-colors hover:bg-tint hover:text-ink"
+        @click="zoomBy(0.8)"
+      >
+        <Minus :size="12" />
+      </button>
+      <button
+        type="button"
+        aria-label="重置视图"
+        title="重置缩放与位置"
+        class="grid h-6 w-6 place-items-center rounded-full transition-colors hover:bg-tint hover:text-ink"
+        @click="resetView"
+      >
+        <RotateCcw :size="11" />
+      </button>
+    </div>
+  </div>
 </template>

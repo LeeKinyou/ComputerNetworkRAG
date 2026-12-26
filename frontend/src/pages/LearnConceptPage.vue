@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
-import { RouterLink, useRoute } from 'vue-router'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { RouterLink, useRoute, useRouter } from 'vue-router'
 import {
   ArrowLeft,
   ArrowRight,
@@ -15,6 +15,7 @@ import {
 import { api } from '@/api/client'
 import type { AnalyticsConcept, GraphDto, PracticeQuestion } from '@/api/client'
 import { useStudent } from '@/composables/useStudent'
+import { renderMarkdown } from '@/utils/markdown'
 
 interface ConceptSource {
   document_id?: string
@@ -36,15 +37,69 @@ interface ConceptDetailDto {
 }
 
 const route = useRoute()
+const router = useRouter()
 const { currentKey } = useStudent()
 
 const conceptId = computed(() => String(route.params.id ?? ''))
+const fromSource = computed(() => (typeof route.query.from === 'string' ? route.query.from : ''))
+const backScope = computed(() => (typeof route.query.scope === 'string' ? route.query.scope : ''))
 const loading = ref(true)
 const loadError = ref('')
 const detail = ref<ConceptDetailDto | null>(null)
 const graph = ref<GraphDto | null>(null)
 const metrics = ref<Record<string, AnalyticsConcept>>({})
 const sampleQuestions = ref<PracticeQuestion[]>([])
+const expandedSources = reactive<Record<string, boolean>>({})
+let loadSeq = 0
+
+const backLabel = computed(() => {
+  if (fromSource.value === 'graph') return '返回知识图谱'
+  if (fromSource.value === 'practice') return '返回练习中心'
+  if (fromSource.value === 'overview') return '返回工作台'
+  if (fromSource.value === 'path') return '返回学习计划'
+  return typeof window !== 'undefined' && window.history.length > 1 ? '返回上一页' : '返回学习计划'
+})
+
+function goBack() {
+  if (fromSource.value === 'graph') {
+    void router.push({
+      path: '/graph',
+      query: {
+        ...(detail.value ? { focus: detail.value.id } : {}),
+        ...(backScope.value ? { scope: backScope.value } : {}),
+      },
+    })
+    return
+  }
+  if (fromSource.value === 'practice') {
+    void router.push('/practice')
+    return
+  }
+  if (fromSource.value === 'overview') {
+    void router.push('/')
+    return
+  }
+  if (fromSource.value === 'path') {
+    void router.push('/path')
+    return
+  }
+  if (typeof window !== 'undefined' && window.history.length > 1) {
+    router.back()
+  } else {
+    void router.push('/path')
+  }
+}
+
+const hasQuestions = computed(() => (detail.value?.question_count ?? sampleQuestions.value.length) > 0)
+
+function isLongExcerpt(text?: string) {
+  return Boolean(text && text.length > 260)
+}
+
+function excerptHtml(text: string, key: string) {
+  if (!isLongExcerpt(text) || expandedSources[key]) return renderMarkdown(text)
+  return renderMarkdown(`${text.slice(0, 260)}…`)
+}
 
 const stateMeta: Record<string, { label: string; cls: string }> = {
   mastered: { label: '已掌握', cls: 'bg-success/12 text-success' },
@@ -124,16 +179,20 @@ const askPrompt = computed(() =>
 )
 
 async function load() {
-  if (!conceptId.value) return
+  const id = conceptId.value
+  if (!id) return
+  const seq = ++loadSeq
   loading.value = true
   loadError.value = ''
   const uq = currentKey.value ? `?user_key=${currentKey.value}` : ''
   const [detailRes, graphRes, metricsRes, qRes] = await Promise.allSettled([
-    api.get<ConceptDetailDto>(`/concepts/${conceptId.value}`),
+    api.get<ConceptDetailDto>(`/concepts/${id}`),
     graph.value ? Promise.resolve(graph.value) : api.get<GraphDto>('/courses/course_cn/graph'),
     api.get<{ items: AnalyticsConcept[] }>(`/analytics/concepts${uq}`),
-    api.get<{ items: PracticeQuestion[] }>(`/questions?concept_id=${conceptId.value}&limit=3&shuffle=false`),
+    api.get<{ items: PracticeQuestion[] }>(`/questions?concept_id=${id}&limit=3&shuffle=false`),
   ])
+
+  if (seq !== loadSeq) return
 
   if (detailRes.status === 'fulfilled') {
     detail.value = detailRes.value
@@ -152,27 +211,40 @@ async function load() {
 }
 
 onMounted(load)
-watch([conceptId, currentKey], load)
+watch(conceptId, () => {
+  if (typeof document !== 'undefined') {
+    document.querySelector('main > .overflow-y-auto')?.scrollTo({ top: 0 })
+  }
+  void load()
+})
+watch(currentKey, load)
 </script>
 
 <template>
   <div class="animate-fade-up page">
     <div class="flex flex-wrap items-center justify-between gap-3">
       <div class="flex items-center gap-2">
-        <RouterLink
-          to="/path"
+        <button
+          type="button"
           class="pill-btn h-8 border border-line bg-surface px-3 text-[11px] text-subink hover:border-line-strong hover:text-ink"
+          @click="goBack"
         >
           <ArrowLeft :size="12" />
-          返回学习计划
-        </RouterLink>
+          {{ backLabel }}
+        </button>
         <span v-if="chapterTitle" class="rounded-full bg-tint px-2.5 py-1 text-[10.5px] text-muted">
           {{ chapterTitle }}
         </span>
       </div>
       <RouterLink
         v-if="detail"
-        :to="{ path: '/graph', query: { focus: detail.id } }"
+        :to="{
+          path: '/graph',
+          query: {
+            focus: detail.id,
+            ...(backScope ? { scope: backScope } : {}),
+          },
+        }"
         class="pill-btn h-8 border border-line bg-surface px-3 text-[11px] text-subink hover:border-line-strong hover:text-ink"
       >
         <Waypoints :size="12" />
@@ -225,21 +297,41 @@ watch([conceptId, currentKey], load)
           </p>
 
           <div class="mt-5 flex flex-wrap items-center gap-2 border-t border-line pt-4">
-            <RouterLink
-              :to="{ path: '/practice', query: { concept: detail.id } }"
-              class="pill-btn h-9 bg-ink px-4 text-[12px] text-canvas hover:opacity-90"
-            >
-              <PenLine :size="13" />
-              学完了，去做练习
-              <span v-if="detail.question_count" class="opacity-75">（{{ detail.question_count }} 题）</span>
-            </RouterLink>
-            <RouterLink
-              :to="{ path: '/chat', query: { q: askPrompt } }"
-              class="pill-btn h-9 border border-line bg-surface px-4 text-[12px] text-subink hover:border-brand/40 hover:text-brand"
-            >
-              <Sparkles :size="13" />
-              让助教举个例子
-            </RouterLink>
+            <template v-if="hasQuestions">
+              <RouterLink
+                :to="{ path: '/practice', query: { concept: detail.id, from: 'learn' } }"
+                class="pill-btn h-9 bg-ink px-4 text-[12px] text-canvas hover:opacity-90"
+              >
+                <PenLine :size="13" />
+                学完了，去做练习
+                <span v-if="detail.question_count" class="opacity-75">（{{ detail.question_count }} 题）</span>
+              </RouterLink>
+              <RouterLink
+                :to="{ path: '/chat', query: { q: askPrompt } }"
+                class="pill-btn h-9 border border-line bg-surface px-4 text-[12px] text-subink hover:border-brand/40 hover:text-brand"
+              >
+                <Sparkles :size="13" />
+                让助教举个例子
+              </RouterLink>
+            </template>
+            <template v-else>
+              <RouterLink
+                :to="{ path: '/chat', query: { q: `${askPrompt} 最后请出一道随堂检验小题并等我回答。` } }"
+                class="pill-btn h-9 bg-ink px-4 text-[12px] text-canvas hover:opacity-90"
+              >
+                <Sparkles :size="13" />
+                让助教讲解并出例题
+              </RouterLink>
+              <RouterLink
+                v-if="detail.chapter_id && !backScope.startsWith('doc:')"
+                :to="{ path: '/practice', query: { chapter: detail.chapter_id } }"
+                class="pill-btn h-9 border border-line bg-surface px-4 text-[12px] text-subink hover:border-brand/40 hover:text-brand"
+              >
+                <PenLine :size="13" />
+                做本章综合题
+              </RouterLink>
+              <span class="text-[11px] text-muted">该概念暂无独立配题</span>
+            </template>
           </div>
         </section>
 
@@ -270,9 +362,19 @@ watch([conceptId, currentKey], load)
                   <ArrowRight :size="11" />
                 </RouterLink>
               </div>
-              <p v-if="source.excerpt" class="mt-2 whitespace-pre-wrap text-[12.5px] leading-[1.8] text-subink">
-                {{ source.excerpt }}
-              </p>
+              <div
+                v-if="source.excerpt"
+                class="answer-md mt-2 text-[12.5px] leading-[1.8] text-subink"
+                v-html="excerptHtml(source.excerpt, `${source.chunk_id ?? idx}`)"
+              />
+              <button
+                v-if="isLongExcerpt(source.excerpt)"
+                type="button"
+                class="mt-1.5 text-[10.5px] text-brand hover:underline"
+                @click="expandedSources[`${source.chunk_id ?? idx}`] = !expandedSources[`${source.chunk_id ?? idx}`]"
+              >
+                {{ expandedSources[`${source.chunk_id ?? idx}`] ? '收起摘录' : '展开全部摘录' }}
+              </button>
             </article>
           </div>
           <div v-else class="px-5 py-8 text-center text-[11.5px] text-muted">
@@ -338,9 +440,12 @@ watch([conceptId, currentKey], load)
                 v-for="item in nextConcepts"
                 :key="item.id"
                 :to="`/learn/${item.id}`"
-                class="flex items-center gap-1 rounded-full border border-brand/25 bg-brand-soft/60 px-2.5 py-1 text-[11px] text-brand hover:border-brand/50"
+                class="flex items-center gap-1.5 rounded-full border border-brand/25 bg-brand-soft/60 px-2.5 py-1 text-[11px] text-brand hover:border-brand/50"
               >
-                {{ item.name }}
+                <span>{{ item.name }}</span>
+                <span class="rounded-full px-1.5 py-0.5 text-[9.5px]" :class="stateMeta[item.state]?.cls">
+                  {{ stateMeta[item.state]?.label }}
+                </span>
                 <ArrowRight :size="10" />
               </RouterLink>
             </div>
@@ -353,9 +458,12 @@ watch([conceptId, currentKey], load)
                 v-for="item in relatedConcepts"
                 :key="item.id"
                 :to="`/learn/${item.id}`"
-                class="rounded-full border border-line bg-tint-soft px-2.5 py-1 text-[11px] text-subink hover:border-line-strong hover:text-ink"
+                class="flex items-center gap-1.5 rounded-full border border-line bg-tint-soft px-2.5 py-1 text-[11px] text-subink hover:border-line-strong hover:text-ink"
               >
-                {{ item.name }}
+                <span>{{ item.name }}</span>
+                <span class="rounded-full px-1.5 py-0.5 text-[9.5px]" :class="stateMeta[item.state]?.cls">
+                  {{ stateMeta[item.state]?.label }}
+                </span>
               </RouterLink>
             </div>
           </template>

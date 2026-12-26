@@ -13,8 +13,7 @@ import {
 } from 'lucide-vue-next'
 import { RouterLink, useRoute } from 'vue-router'
 import GraphCanvas from '@/components/GraphCanvas.vue'
-import type { GraphLink, GraphNode } from '@/mock/data'
-import { masteryLabel, type Mastery } from '@/mock/workbench'
+import { masteryLabel, type GraphLink, type GraphNode, type Mastery } from '@/types/course'
 import {
   api,
   type AnalyticsConcept,
@@ -211,17 +210,26 @@ const masteryTone: Record<string, string> = {
 
 const difficultyLabel: Record<string, string> = { easy: '基础', medium: '进阶', hard: '挑战' }
 
-/** 与 GraphCanvas 的章节填充色保持一致，图例里的色点就是节点底色。 */
-const CHAPTER_TONES = ['#5B7BD5', '#4C9AA8', '#7C6BC4', '#C08A4E', '#5F9E78', '#B06A72']
+/** 与 GraphCanvas 的章节填充色保持一致（10 组区分色），图例里的色点就是节点底色。 */
+const CHAPTER_TONES = [
+  '#5B7BD5',
+  '#4C9AA8',
+  '#7C6BC4',
+  '#C08A4E',
+  '#5F9E78',
+  '#B06A72',
+  '#4F83B8',
+  '#9A72B8',
+  '#7B9A58',
+  '#C2765A',
+]
 
-const related = computed(() => {
+const prerequisites = computed(() => {
   if (!selected.value) return []
   return links.value
-    .filter((link) => link.source === selected.value!.id || link.target === selected.value!.id)
-    .map((link) => (link.source === selected.value!.id ? link.target : link.source))
-    .slice(0, 6)
-    .flatMap((id) => {
-      const found = nodes.value.find((node) => node.id === id)
+    .filter((link) => link.kind === 'prerequisite' && link.target === selected.value!.id)
+    .flatMap((link) => {
+      const found = nodes.value.find((node) => node.id === link.source)
       return found ? [found] : []
     })
 })
@@ -232,6 +240,29 @@ const nextSteps = computed(() => {
     .filter((link) => link.kind === 'prerequisite' && link.source === selected.value!.id)
     .flatMap((link) => {
       const found = nodes.value.find((node) => node.id === link.target)
+      return found ? [found] : []
+    })
+})
+
+const related = computed(() => {
+  if (!selected.value) return []
+  const excluded = new Set<string>([
+    selected.value.id,
+    ...prerequisites.value.map((n) => n.id),
+    ...nextSteps.value.map((n) => n.id),
+  ])
+  const seen = new Set<string>()
+  return links.value
+    .filter((link) => link.source === selected.value!.id || link.target === selected.value!.id)
+    .map((link) => (link.source === selected.value!.id ? link.target : link.source))
+    .filter((id) => {
+      if (excluded.has(id) || seen.has(id)) return false
+      seen.add(id)
+      return true
+    })
+    .slice(0, 6)
+    .flatMap((id) => {
+      const found = nodes.value.find((node) => node.id === id)
       return found ? [found] : []
     })
 })
@@ -306,9 +337,15 @@ function onSearchBlur() {
   }, 150)
 }
 
+const weakCursor = ref(0)
+
 function focusWeak() {
-  const hit = nodes.value.find((node) => masteryOf(node) === 'weak')
-  if (hit) selectedId.value = hit.id
+  const weakNodes = nodes.value.filter((node) => masteryOf(node) === 'weak')
+  if (!weakNodes.length) return
+  const idx = weakCursor.value % weakNodes.length
+  const hit = weakNodes[idx]
+  weakCursor.value = (idx + 1) % weakNodes.length
+  selectedId.value = hit.id
 }
 
 function applyFocus() {
@@ -319,21 +356,22 @@ function applyFocus() {
 }
 
 function applyScope() {
-  const requested = typeof route.query.scope === 'string' ? route.query.scope : ''
-  if (!requested) return
-  if (requested === 'all' || requested === 'course') {
-    scope.value = requested
+  const requested = typeof route.query.scope === 'string' ? route.query.scope : scope.value
+  if (!requested || requested === 'all' || requested === 'course') {
+    scope.value = requested || 'all'
     return
   }
   if (requested.startsWith('chapter:')) {
     const id = requested.slice('chapter:'.length)
-    if (courseChapterOptions.value.some((chapter) => chapter.id === id)) scope.value = requested
+    scope.value = courseChapterOptions.value.some((chapter) => chapter.id === id) ? requested : 'all'
     return
   }
   if (requested.startsWith('doc:')) {
     const docId = requested.slice('doc:'.length)
-    if (docScopes.value.some((doc) => doc.document_id === docId)) scope.value = requested
+    scope.value = docScopes.value.some((doc) => doc.document_id === docId) ? requested : 'all'
+    return
   }
+  scope.value = 'all'
 }
 
 watch(() => route.query.focus, applyFocus)
@@ -407,10 +445,28 @@ async function loadMasteryData() {
   }
 }
 
+const detailPanelRef = ref<HTMLElement | null>(null)
+const detailLoading = ref(false)
+let detailSeq = 0
+let questionSeq = 0
+
+function onCanvasSelect(id: string) {
+  selectedId.value = id
+  // 手机与平板端右侧详情折在下方，点击节点后平滑滚到详情面板提供直观反馈
+  if (typeof window !== 'undefined' && window.innerWidth < 1280) {
+    window.setTimeout(() => {
+      detailPanelRef.value?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    }, 60)
+  }
+}
+
 async function loadDetail() {
-  if (!selectedId.value) return
-  const node = allNodes.value.find((item) => item.id === selectedId.value)
+  const targetId = selectedId.value
+  if (!targetId) return
+  const node = allNodes.value.find((item) => item.id === targetId)
   if (!node) return
+  const seq = ++detailSeq
+  detailLoading.value = true
   try {
     const detail = await api.get<{
       title: string
@@ -423,7 +479,8 @@ async function loadDetail() {
         title: string
         locator?: { section_path?: string[]; page?: number | null }
       }[]
-    }>(`/concepts/${selectedId.value}`)
+    }>(`/concepts/${targetId}`)
+    if (seq !== detailSeq || selectedId.value !== targetId) return
     const refs: SourceRefLink[] = (detail.sources ?? []).map((source) => {
       const path = (source.locator?.section_path ?? []).join(' / ')
       const page = source.locator?.page ? `第 ${source.locator.page} 页` : ''
@@ -435,7 +492,7 @@ async function loadDetail() {
     })
     nodeExtra.value = {
       ...nodeExtra.value,
-      [selectedId.value]: {
+      [targetId]: {
         desc: detail.description || node.desc,
         refs,
         ...(detail.node_kind ? { node_kind: detail.node_kind } : {}),
@@ -444,23 +501,28 @@ async function loadDetail() {
     }
   } catch {
     // 详情拉取失败时保留图谱自带描述
+  } finally {
+    if (seq === detailSeq) detailLoading.value = false
   }
 }
 
 async function loadQuestions() {
-  const node = allNodes.value.find((item) => item.id === selectedId.value)
+  const targetId = selectedId.value
+  const node = allNodes.value.find((item) => item.id === targetId)
   const kind = node?.node_kind ?? 'concept'
-  if (!selectedId.value || kind !== 'concept' || (node?.question_count ?? 0) <= 0) {
+  const seq = ++questionSeq
+  if (!targetId || kind !== 'concept' || (node?.question_count ?? 0) <= 0) {
     questions.value = []
     return
   }
   try {
     const result = await api.get<{ items: PracticeQuestion[] }>(
-      `/questions?limit=5&shuffle=false&concept_id=${selectedId.value}`,
+      `/questions?limit=5&shuffle=false&concept_id=${targetId}`,
     )
+    if (seq !== questionSeq || selectedId.value !== targetId) return
     questions.value = result.items
   } catch {
-    questions.value = []
+    if (seq === questionSeq) questions.value = []
   }
 }
 
@@ -645,7 +707,7 @@ watch(currentKey, () => {
               :categories="categories"
               :mastery="masteryMapReal"
               :selected-id="selectedId"
-              @select="selectedId = $event"
+              @select="onCanvasSelect"
             />
           </div>
         </div>
@@ -669,7 +731,7 @@ watch(currentKey, () => {
         </div>
       </section>
 
-      <section class="surface flex flex-col overflow-hidden xl:min-h-[600px]">
+      <section ref="detailPanelRef" class="surface flex flex-col overflow-hidden xl:min-h-[600px]">
         <header class="flex items-center justify-between border-b border-line px-4 py-3">
           <div class="flex items-center gap-2">
             <Waypoints :size="14" class="text-muted" />
@@ -739,7 +801,10 @@ watch(currentKey, () => {
           </div>
 
           <div class="min-h-0 flex-1 overflow-y-auto p-4">
-            <div class="text-[10.5px] text-muted">原文出处</div>
+            <div class="flex items-center justify-between text-[10.5px] text-muted">
+              <span>原文出处</span>
+              <span v-if="detailLoading" class="text-[10px] text-brand">加载中…</span>
+            </div>
             <ul class="mt-2 flex flex-col gap-1.5">
               <li v-for="(ref, idx) in selected.refs" :key="`${ref.chunkId ?? ref.label}-${idx}`">
                 <RouterLink
@@ -762,10 +827,24 @@ watch(currentKey, () => {
                   <span class="min-w-0 flex-1 truncate">{{ ref.label }}</span>
                 </div>
               </li>
-              <li v-if="!selected.refs.length" class="text-[10.5px] text-muted">
+              <li v-if="!selected.refs.length && !detailLoading" class="text-[10.5px] text-muted">
                 {{ isDocSource ? '上传文档里暂未定位到对应原文段落。' : '暂无原文出处记录。' }}
               </li>
             </ul>
+
+            <template v-if="prerequisites.length">
+              <div class="mt-4 text-[10.5px] text-muted">前置知识</div>
+              <div class="mt-2 flex flex-wrap gap-1.5">
+                <button
+                  v-for="pre in prerequisites"
+                  :key="pre.id"
+                  class="rounded-full border border-line bg-tint-soft px-2.5 py-1 text-[10.5px] text-subink transition-colors hover:border-brand/40 hover:text-ink"
+                  @click="selectedId = pre.id"
+                >
+                  {{ pre.name }}
+                </button>
+              </div>
+            </template>
 
             <template v-if="nextSteps.length">
               <div class="mt-4 text-[10.5px] text-muted">下一步</div>
@@ -824,8 +903,14 @@ watch(currentKey, () => {
 
           <div class="flex flex-col gap-2 border-t border-line p-3">
             <RouterLink
-              v-if="isConcept && !isDocSource"
-              :to="`/learn/${selected.id}`"
+              v-if="isConcept"
+              :to="{
+                path: `/learn/${selected.id}`,
+                query: {
+                  from: 'graph',
+                  ...(selected.document_id ? { scope: `doc:${selected.document_id}` } : scope !== 'all' ? { scope } : {}),
+                },
+              }"
               class="pill-btn h-9 w-full justify-center border border-line bg-surface text-[11.5px] text-subink hover:border-brand/40 hover:text-brand"
             >
               <BookOpen :size="13" />
