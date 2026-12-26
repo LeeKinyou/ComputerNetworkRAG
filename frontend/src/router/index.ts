@@ -65,4 +65,27 @@ router.beforeEach(async (to) => {
   return true
 })
 
+const ROUTE_TITLES: Record<string, string> = {
+  login: '登录',
+  overview: '工作台',
+  assignments: '作业',
+  graph: '知识图谱',
+  learn: '概念导学',
+  path: '学习计划',
+  chat: '智能问答',
+  practice: '练习中心',
+  wrongbook: '错题本',
+  documents: '知识库',
+  progress: '学习报告',
+  insights: '学情分析',
+  profile: '我的',
+  screen: '教师看板',
+}
+
+router.afterEach((to) => {
+  if (typeof document === 'undefined') return
+  const title = ROUTE_TITLES[String(to.name ?? '')]
+  document.title = title ? `${title} · 智网系统` : '智网系统'
+})
+
 export default router

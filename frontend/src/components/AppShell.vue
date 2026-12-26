@@ -12,7 +12,6 @@ import {
   LayoutDashboard,
   LayoutGrid,
   LogOut,
-  Menu,
   Monitor,
   Moon,
   PenLine,
@@ -57,12 +56,36 @@ async function onLogout() {
 const { isDark, toggle } = useTheme()
 
 const navGroups = computed(() => {
-  const teacherGroup = {
-    title: '教师视图',
-    items: [
-      { to: '/insights', label: '学情分析', icon: BarChart3 },
-      { to: '/screen', label: '教师看板', icon: Monitor },
-    ],
+  if (isTeacherAccount.value) {
+    return [
+      {
+        title: '教学管理',
+        items: [
+          { to: '/insights', label: '学情分析', icon: BarChart3 },
+          { to: '/screen', label: '教师看板', icon: Monitor },
+          { to: '/assignments', label: '作业批改', icon: ClipboardList },
+          { to: '/documents', label: '知识库', icon: BookOpen },
+        ],
+      },
+      {
+        title: '课程工具',
+        items: [
+          { to: '/chat', label: '智能问答', icon: Bot },
+          { to: '/graph', label: '知识图谱', icon: Waypoints },
+          { to: '/practice', label: '题库预览', icon: PenLine },
+        ],
+      },
+      {
+        title: '学生视角预览',
+        items: [
+          { to: '/', label: '学生工作台', icon: LayoutDashboard },
+          { to: '/path', label: '学习计划', icon: RouteIcon },
+          { to: '/wrongbook', label: '错题本', icon: BookMarked },
+          { to: '/progress', label: '学习报告', icon: TrendingUp },
+          { to: '/profile', label: '我的', icon: UserRound },
+        ],
+      },
+    ]
   }
   const mainGroup = {
     title: '学习主线',
@@ -76,7 +99,7 @@ const navGroups = computed(() => {
     ],
   }
   const archiveGroup = {
-    title: '复盘与档案',
+    title: '计划与复盘',
     items: [
       { to: '/path', label: '学习计划', icon: RouteIcon },
       { to: '/wrongbook', label: '错题本', icon: BookMarked },
@@ -84,22 +107,35 @@ const navGroups = computed(() => {
       { to: '/profile', label: '我的', icon: UserRound },
     ],
   }
-  if (isTeacherAccount.value) {
-    return [teacherGroup, mainGroup, archiveGroup]
-  }
   const groups = [mainGroup, archiveGroup]
-  if (isTeacher.value) groups.push(teacherGroup)
+  if (isTeacher.value) {
+    groups.push({
+      title: '教师视图',
+      items: [
+        { to: '/insights', label: '学情分析', icon: BarChart3 },
+        { to: '/screen', label: '教师看板', icon: Monitor },
+      ],
+    })
+  }
   return groups
 })
 
-/** 手机底部标签栏：只放最高频的五个入口，其余走「更多」抽屉。 */
-const tabs = [
-  { to: '/', label: '工作台', icon: LayoutDashboard },
-  { to: '/chat', label: '问答', icon: Bot },
-  { to: '/assignments', label: '作业', icon: ClipboardList },
-  { to: '/practice', label: '练习', icon: PenLine },
-  { to: '/profile', label: '我的', icon: UserRound },
-]
+/** 手机底部标签栏：按角色区分高频入口，其余收进底部右侧「更多」抽屉，去掉顶栏重复汉堡键。 */
+const tabs = computed(() =>
+  isTeacherAccount.value
+    ? [
+        { to: '/insights', label: '学情', icon: BarChart3 },
+        { to: '/assignments', label: '作业', icon: ClipboardList },
+        { to: '/documents', label: '知识库', icon: BookOpen },
+        { to: '/screen', label: '看板', icon: Monitor },
+      ]
+    : [
+        { to: '/', label: '工作台', icon: LayoutDashboard },
+        { to: '/chat', label: '问答', icon: Bot },
+        { to: '/assignments', label: '作业', icon: ClipboardList },
+        { to: '/practice', label: '练习', icon: PenLine },
+      ],
+)
 
 const labels: Record<string, string> = {
   overview: '工作台',
@@ -135,9 +171,16 @@ function navClass(to: string, size: 'desktop' | 'drawer') {
 
 /** 手机抽屉导航：从左侧滑出，承载桌面侧栏里的全部入口。 */
 const drawerOpen = ref(false)
+const mainScrollRef = ref<HTMLElement | null>(null)
 watch(
   () => route.fullPath,
   () => (drawerOpen.value = false),
+)
+watch(
+  () => route.path,
+  () => {
+    mainScrollRef.value?.scrollTo({ top: 0 })
+  },
 )
 
 interface ConceptHit {
@@ -148,14 +191,19 @@ interface ConceptHit {
 }
 
 const paletteOpen = ref(false)
+const paletteLoading = ref(false)
 const helpOpen = ref(false)
 const keyword = ref('')
 const activeIndex = ref(0)
 const inputRef = ref<HTMLInputElement | null>(null)
 const concepts = ref<ConceptHit[]>([])
+const isMac =
+  typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent)
+const shortcutHint = isMac ? '⌘ K' : 'Ctrl K'
 
 async function ensureConcepts(force = false) {
   if (concepts.value.length && !force) return
+  paletteLoading.value = true
   try {
     const graph = await api.get<{
       nodes: { id: string; name: string; desc?: string; chapter_id?: string }[]
@@ -171,6 +219,8 @@ async function ensureConcepts(force = false) {
     }))
   } catch {
     if (!concepts.value.length) concepts.value = []
+  } finally {
+    paletteLoading.value = false
   }
 }
 
@@ -211,7 +261,7 @@ function onPaletteKeydown(event: KeyboardEvent) {
   }
   if (event.key === 'ArrowDown') {
     event.preventDefault()
-    activeIndex.value = Math.min(activeIndex.value + 1, hits.value.length - 1)
+    activeIndex.value = hits.value.length ? Math.min(activeIndex.value + 1, hits.value.length - 1) : 0
   } else if (event.key === 'ArrowUp') {
     event.preventDefault()
     activeIndex.value = Math.max(activeIndex.value - 1, 0)
@@ -221,10 +271,11 @@ function onPaletteKeydown(event: KeyboardEvent) {
   }
 }
 
-// Ctrl + K 唤出搜索；Esc 关闭抽屉或帮助弹窗。不拦截其他快捷键
+// Ctrl/⌘ + K 唤出搜索；Esc 关闭搜索弹窗、帮助弹窗或抽屉
 function onGlobalKeydown(event: KeyboardEvent) {
   if (event.key === 'Escape') {
-    if (helpOpen.value) helpOpen.value = false
+    if (paletteOpen.value) closePalette()
+    else if (helpOpen.value) helpOpen.value = false
     else if (drawerOpen.value) drawerOpen.value = false
   }
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
@@ -313,9 +364,6 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
         class="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-line bg-surface/65 px-3 backdrop-blur-xl sm:px-6"
       >
         <div class="flex min-w-0 items-center gap-2 text-[12.5px] text-muted">
-          <button class="icon-btn -ml-1.5 shrink-0 lg:hidden" aria-label="打开导航" @click="drawerOpen = true">
-            <Menu :size="18" />
-          </button>
           <span class="hidden sm:inline">计算机网络</span>
           <span class="hidden text-line-strong sm:inline">/</span>
           <span class="truncate font-medium text-ink">{{ currentLabel }}</span>
@@ -329,7 +377,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
           >
             <Search :size="13.5" />
             <span class="hidden sm:inline">搜索知识点</span>
-            <kbd class="hidden rounded-md bg-surface px-1.5 py-0.5 text-[10px] text-muted lg:inline">Ctrl K</kbd>
+            <kbd class="hidden rounded-md bg-surface px-1.5 py-0.5 text-[10px] text-muted lg:inline">{{ shortcutHint }}</kbd>
           </button>
           <button
             class="icon-btn hidden sm:inline-flex"
@@ -368,7 +416,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
             <select
               :value="currentKey"
               aria-label="切换当前学生"
-              class="h-7 max-w-[84px] cursor-pointer appearance-none truncate bg-transparent pr-3 text-[11px] font-semibold outline-none sm:max-w-none"
+              class="h-7 max-w-[104px] cursor-pointer appearance-none truncate bg-transparent pr-3.5 text-[11px] font-semibold outline-none sm:max-w-none"
               :class="isTeacherAccount ? 'text-warn' : 'text-brand'"
               @change="onStudentChange"
             >
@@ -412,7 +460,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
         </div>
       </header>
 
-      <div class="min-h-0 flex-1 overflow-y-auto">
+      <div ref="mainScrollRef" class="min-h-0 flex-1 overflow-y-auto">
         <slot />
       </div>
     </main>
@@ -536,6 +584,17 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
           </label>
 
           <button
+            class="flex w-full items-center gap-2 rounded-xl px-2 py-2 text-[12.5px] text-subink transition-colors hover:bg-tint"
+            @click="
+              drawerOpen = false;
+              helpOpen = true
+            "
+          >
+            <HelpCircle :size="15" class="text-muted" />
+            使用帮助与快捷键
+          </button>
+
+          <button
             v-if="authEnabled && user"
             class="flex w-full items-center gap-2 rounded-xl px-2 py-2 text-[12.5px] text-subink transition-colors hover:bg-tint"
             @click="onLogout"
@@ -583,7 +642,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
             <div class="mt-1.5 space-y-1.5 text-[11.5px]">
               <div class="flex items-center justify-between">
                 <span class="text-muted">全局搜索知识点并跳转图谱</span>
-                <kbd class="rounded-md border border-line bg-tint px-1.5 py-0.5 font-mono text-[10px] text-subink">Ctrl K</kbd>
+                <kbd class="rounded-md border border-line bg-tint px-1.5 py-0.5 font-mono text-[10px] text-subink">{{ shortcutHint }}</kbd>
               </div>
               <div class="flex items-center justify-between">
                 <span class="text-muted">智能问答发送 / 换行</span>
@@ -620,7 +679,10 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
           />
           <kbd class="hidden rounded-md bg-tint px-1.5 py-0.5 text-[10px] text-muted sm:inline">Esc</kbd>
         </div>
-        <ul v-if="hits.length" class="max-h-[320px] overflow-y-auto p-1.5">
+        <div v-if="paletteLoading && !concepts.length" class="px-4 py-8 text-center text-[11.5px] text-muted">
+          正在加载课程知识点…
+        </div>
+        <ul v-else-if="hits.length" class="max-h-[320px] overflow-y-auto p-1.5">
           <li
             v-for="(hit, i) in hits"
             :key="hit.id"
@@ -631,19 +693,19 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
           >
             <div class="min-w-0">
               <p class="truncate text-[12.5px] font-medium text-ink">{{ hit.name }}</p>
-              <p class="mt-0.5 truncate text-[10px] text-muted">{{ hit.desc || hit.chapter }}</p>
+              <p class="mt-0.5 truncate text-[10.5px] text-muted">{{ hit.desc || hit.chapter }}</p>
             </div>
-            <span class="hidden shrink-0 rounded-full bg-tint-soft px-2 py-0.5 text-[9.5px] text-muted sm:inline">
+            <span class="hidden shrink-0 rounded-full bg-tint-soft px-2 py-0.5 text-[10px] text-muted sm:inline">
               {{ hit.chapter }}
             </span>
           </li>
         </ul>
-        <div v-else class="px-4 py-8 text-center text-[11px] text-muted">
+        <div v-else class="px-4 py-8 text-center text-[11.5px] text-muted">
           没找到匹配的知识点，换个关键词试试
         </div>
-        <div class="flex items-center justify-between border-t border-line px-4 py-2 text-[9.5px] text-muted">
+        <div class="flex items-center justify-between border-t border-line px-4 py-2 text-[10px] text-muted">
           <span>↑↓ 选择 · Enter 定位</span>
-          <span class="hidden sm:inline">Ctrl + K 关闭</span>
+          <span class="hidden sm:inline">{{ shortcutHint }} / Esc 关闭</span>
         </div>
       </div>
     </div>

@@ -41,32 +41,36 @@ function goAssignment(id?: string | null) {
       {{ index + 1 }}
     </span>
     <div class="min-w-0 flex-1">
-      <div class="flex flex-wrap items-center gap-2">
+      <div class="flex flex-wrap items-center gap-x-2 gap-y-1">
         <span class="text-[13px] font-medium text-ink">{{ task.title }}</span>
-        <span class="rounded-full px-1.5 py-0.5 text-[10px] font-medium" :class="actionMeta[task.action]?.cls">
+        <span class="rounded-full px-1.5 py-0.5 text-[10.5px] font-medium" :class="actionMeta[task.action]?.cls">
           {{ actionMeta[task.action]?.label }}
         </span>
-        <span class="text-[10.5px] text-muted">{{ task.chapter_title }}</span>
+        <span class="text-[11px] text-muted">{{ task.chapter_title }}</span>
+        <span class="inline-flex items-center gap-1 text-[10.5px] text-muted sm:hidden">
+          <Clock :size="10.5" />
+          {{ task.minutes }} 分钟
+        </span>
       </div>
-      <p class="mt-1 text-[11px] leading-relaxed text-muted">{{ task.reason }}</p>
+      <p class="mt-1 text-[11.5px] leading-relaxed text-muted">{{ task.reason }}</p>
     </div>
-    <span class="mt-0.5 hidden shrink-0 items-center gap-1 text-[10.5px] text-muted sm:flex">
-      <Clock :size="10.5" />
+    <span class="mt-0.5 hidden shrink-0 items-center gap-1 text-[11px] text-muted sm:flex">
+      <Clock :size="11" />
       {{ task.minutes }} 分钟
     </span>
-    <div class="mt-0.5 flex w-full shrink-0 items-center justify-end gap-1.5 sm:w-auto">
+    <div class="mt-1 flex w-full shrink-0 flex-wrap items-center justify-end gap-1.5 sm:mt-0.5 sm:w-auto">
       <button
         v-if="task.kind === 'assignment'"
-        class="pill-btn h-7 border border-line bg-surface px-2.5 text-[10.5px] text-subink hover:border-brand/40 hover:text-brand"
+        class="pill-btn h-8 border border-line bg-surface px-3 text-[11px] text-subink hover:border-brand/40 hover:text-brand"
         @click="goAssignment(task.assignment_id)"
       >
-        <ClipboardList :size="11" />
+        <ClipboardList :size="12" />
         去作业
       </button>
       <template v-else>
         <button
           v-if="task.concept_id && (task.action === 'learn' || task.action === 'review')"
-          class="pill-btn h-7 px-2.5 text-[10.5px]"
+          class="pill-btn h-8 px-3 text-[11px]"
           :class="
             task.action === 'learn'
               ? 'bg-ink text-canvas hover:opacity-90'
@@ -74,30 +78,30 @@ function goAssignment(id?: string | null) {
           "
           @click="goLearn(task.concept_id)"
         >
-          <BookOpen :size="11" />
+          <BookOpen :size="12" />
           {{ task.action === 'learn' ? '先学习' : '看导学' }}
         </button>
         <button
-          class="pill-btn h-7 border border-line bg-surface px-2.5 text-[10.5px] text-subink hover:border-brand/40 hover:text-brand"
+          class="pill-btn h-8 border border-line bg-surface px-3 text-[11px] text-subink hover:border-brand/40 hover:text-brand"
           @click="goPractice(task.concept_id)"
         >
-          <PenLine :size="11" />
+          <PenLine :size="12" />
           去练习
         </button>
         <button
-          class="pill-btn h-7 border border-line bg-surface px-2.5 text-[10.5px] text-subink hover:border-line-strong hover:text-ink"
+          class="pill-btn h-8 border border-line bg-surface px-3 text-[11px] text-subink hover:border-line-strong hover:text-ink"
           @click="goAsk(task.title)"
         >
-          <CircleHelp :size="11" />
+          <CircleHelp :size="12" />
           去问
         </button>
         <button
           v-if="skippable && task.concept_id"
-          class="pill-btn h-7 border border-line bg-surface px-2 text-[10.5px] text-muted hover:border-line-strong hover:text-subink"
+          class="pill-btn h-8 border border-line bg-surface px-2.5 text-[11px] text-muted hover:border-line-strong hover:text-subink"
           title="暂缓这个概念，之后可在上方恢复"
           @click="emit('skip', task.concept_id)"
         >
-          <EyeOff :size="11" />
+          <EyeOff :size="12" />
           暂缓
         </button>
       </template>

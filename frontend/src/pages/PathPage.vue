@@ -32,12 +32,16 @@ async function ensureConceptTitles() {
   }
 }
 
+let requestSeq = 0
+
 async function load() {
+  const seq = ++requestSeq
   loading.value = true
   loadError.value = ''
   try {
     const q = currentKey.value ? `?user_key=${encodeURIComponent(currentKey.value)}` : ''
     const data = await api.get<LearningPlan>(`/learning/next${q}`)
+    if (seq !== requestSeq) return
     plan.value = data
     if (data.preferences) {
       dailyMinutes.value = data.preferences.daily_minutes ?? 45
@@ -46,10 +50,11 @@ async function load() {
       if (skippedConcepts.value.length) void ensureConceptTitles()
     }
   } catch {
+    if (seq !== requestSeq) return
     plan.value = null
     loadError.value = '学习计划加载失败，请确认服务正常后重试。'
   } finally {
-    loading.value = false
+    if (seq === requestSeq) loading.value = false
   }
 }
 

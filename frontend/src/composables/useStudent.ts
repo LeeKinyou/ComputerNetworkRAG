@@ -76,7 +76,21 @@ export function unlockStudent() {
 
 export function resetStudent() {
   lockedKey = null
-  if (students.value.length) currentKey.value = students.value[0].key
+  if (students.value.length) {
+    currentKey.value = students.value[0].key
+    localStorage.setItem(STORAGE_KEY, currentKey.value)
+  } else {
+    currentKey.value = ''
+    localStorage.removeItem(STORAGE_KEY)
+  }
+}
+
+/** 登出或 401 失效时彻底清理学生名单与缓存，防止跨账号残留。 */
+export function clearStudentState() {
+  lockedKey = null
+  currentKey.value = ''
+  students.value = []
+  localStorage.removeItem(STORAGE_KEY)
 }
 
 export function setStudent(key: string) {

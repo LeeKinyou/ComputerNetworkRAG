@@ -16,12 +16,13 @@ import {
   UserRound,
   XCircle,
 } from 'lucide-vue-next'
-import { useRouter } from 'vue-router'
+import { RouterLink, useRouter } from 'vue-router'
 import { api, ApiError } from '@/api/client'
 import type { LearningPlan, PracticeAttemptRow, StudyNoteDto, WrongBook } from '@/api/client'
 import { useAuth } from '@/composables/useAuth'
 import { useTheme } from '@/composables/useTheme'
 import { useStudent } from '@/composables/useStudent'
+import { renderMarkdown } from '@/utils/markdown'
 
 const router = useRouter()
 const { current, currentKey } = useStudent()
@@ -49,14 +50,18 @@ const totalAttempts = ref(0)
 const wrongbook = ref<WrongBook | null>(null)
 const notes = ref<StudyNoteDto[]>([])
 const expandedNoteId = ref('')
+const confirmDeleteNoteId = ref('')
 const deletingNoteId = ref('')
 const noteError = ref('')
 const loadError = ref('')
+const showAllAttempts = ref(false)
+let loadSeq = 0
 const sessions = ref<
   { id: string; title: string; last_run?: { question: string; status: string; created_at: string } | null }[]
 >([])
 
 async function load() {
+  const seq = ++loadSeq
   const key = profileKey.value
   const uq = key ? `user_key=${key}` : ''
   const uqAmp = uq ? `&${uq}` : ''
@@ -68,6 +73,7 @@ async function load() {
       api.get<{ items: typeof sessions.value }>(`/chat-sessions${uqMark}`),
       api.get<{ items: StudyNoteDto[] }>(`/notes${uqMark}`),
     ])
+    if (seq !== loadSeq) return
     plan.value = null
     attempts.value = []
     totalAttempts.value = 0
@@ -82,12 +88,14 @@ async function load() {
 
   const [pRes, aRes, sStatRes, wRes, sRes, nRes] = await Promise.allSettled([
     api.get<LearningPlan>(`/learning/next?limit=3${uqAmp}`),
-    api.get<{ items: PracticeAttemptRow[] }>(`/practice/attempts?limit=30${uqAmp}`),
+    api.get<{ items: PracticeAttemptRow[] }>(`/practice/attempts?limit=50${uqAmp}`),
     api.get<{ total: number; correct: number; rate: number }>(`/practice/stats${uqMark}`),
     api.get<WrongBook>(`/practice/wrongbook${uqMark}`),
     api.get<{ items: typeof sessions.value }>(`/chat-sessions${uqMark}`),
     api.get<{ items: StudyNoteDto[] }>(`/notes${uqMark}`),
   ])
+
+  if (seq !== loadSeq) return
 
   plan.value = pRes.status === 'fulfilled' ? pRes.value : null
   attempts.value = aRes.status === 'fulfilled' ? aRes.value.items ?? [] : []
@@ -104,7 +112,12 @@ async function load() {
 
 async function removeNote(id: string) {
   if (deletingNoteId.value) return
+  if (confirmDeleteNoteId.value !== id) {
+    confirmDeleteNoteId.value = id
+    return
+  }
   deletingNoteId.value = id
+  confirmDeleteNoteId.value = ''
   noteError.value = ''
   try {
     const q = !authEnabled.value && profileKey.value ? `?user_key=${profileKey.value}` : ''
@@ -145,7 +158,13 @@ const filtered = computed(() => {
   return attempts.value
 })
 
-const visible = computed(() => filtered.value.slice(0, 12))
+const visible = computed(() =>
+  showAllAttempts.value ? filtered.value : filtered.value.slice(0, 12),
+)
+
+watch(filter, () => {
+  showAllAttempts.value = false
+})
 
 const stats = computed(() => [
   { label: '累计作答', value: totalAttempts.value },
@@ -172,9 +191,10 @@ function timeLabel(value: string) {
 }
 
 function exportAttempts() {
-  if (!attempts.value.length) return
+  const list = filtered.value
+  if (!list.length) return
   const header = ['题目', '结果', '章节', '我的答案', '正确答案', '时间']
-  const rows = attempts.value.map((a) => [
+  const rows = list.map((a) => [
     a.stem,
     a.correct ? '答对' : '答错',
     chapterTitles.value[a.chapter_id] ?? a.chapter_id,
@@ -276,11 +296,11 @@ function exportAttempts() {
       </section>
 
       <div class="flex flex-col gap-4">
-        <section v-if="!isTeacherAccount" class="surface overflow-hidden">
+        <section class="surface overflow-hidden">
           <header class="flex items-center justify-between border-b border-line px-4 py-3 sm:px-5 sm:py-3.5">
             <div class="flex items-center gap-2">
               <StickyNote :size="14" class="text-muted" />
-              <h2 class="text-[12.5px] font-medium">我的笔记</h2>
+              <h2 class="text-[12.5px] font-medium">{{ isTeacherAccount ? '备课笔记' : '我的笔记' }}</h2>
               <span class="rounded-md bg-tint px-1.5 py-0.5 text-[10px] text-muted">{{ notes.length }}</span>
             </div>
             <span class="text-[10px] text-muted">在智能问答中点「存为笔记」会归档到这里</span>
@@ -296,16 +316,37 @@ function exportAttempts() {
                   @click="expandedNoteId = expandedNoteId === note.id ? '' : note.id"
                 >
                   <p class="text-[12px] font-medium text-ink">{{ note.title }}</p>
-                  <p
-                    class="mt-1 whitespace-pre-wrap text-[11px] leading-relaxed text-muted"
-                    :class="expandedNoteId === note.id ? '' : 'line-clamp-2'"
-                  >
-                    {{ note.content }}
+                  <div
+                    v-if="expandedNoteId === note.id"
+                    class="answer-md mt-2 text-[11.5px] leading-relaxed text-subink"
+                    v-html="renderMarkdown(note.content)"
+                  />
+                  <p v-else class="mt-1 line-clamp-2 text-[11px] leading-relaxed text-muted">
+                    {{ note.content.replace(/[#*`>-]/g, ' ').replace(/\s+/g, ' ').trim() }}
                   </p>
                 </button>
                 <div class="flex shrink-0 items-center gap-2">
                   <span class="font-mono text-[9.5px] text-muted">{{ timeLabel(note.created_at) }}</span>
+                  <template v-if="confirmDeleteNoteId === note.id">
+                    <button
+                      type="button"
+                      class="rounded-full bg-[#E36A6A] px-2 py-0.5 text-[10px] font-medium text-white hover:opacity-90"
+                      :disabled="deletingNoteId === note.id"
+                      @click="removeNote(note.id)"
+                    >
+                      确认删
+                    </button>
+                    <button
+                      type="button"
+                      class="rounded-full border border-line px-2 py-0.5 text-[10px] text-muted hover:text-ink"
+                      @click="confirmDeleteNoteId = ''"
+                    >
+                      取消
+                    </button>
+                  </template>
                   <button
+                    v-else
+                    type="button"
                     class="icon-btn h-7 w-7 text-muted hover:text-[#E36A6A]"
                     :disabled="deletingNoteId === note.id"
                     aria-label="删除笔记"
@@ -327,8 +368,8 @@ function exportAttempts() {
             <div class="flex items-center gap-2">
               <FileText :size="14" class="text-muted" />
               <h2 class="text-[12.5px] font-medium">练习记录</h2>
-              <span class="rounded-md bg-tint px-1.5 py-0.5 text-[10px] text-muted">{{ attempts.length }}</span>
-              <span v-if="filtered.length > visible.length" class="text-[9.5px] text-muted">
+              <span class="rounded-md bg-tint px-1.5 py-0.5 text-[10px] text-muted">{{ filtered.length }}</span>
+              <span v-if="!showAllAttempts && filtered.length > visible.length" class="text-[9.5px] text-muted">
                 显示前 {{ visible.length }} 条
               </span>
             </div>
@@ -374,31 +415,44 @@ function exportAttempts() {
           <div v-else class="px-5 py-8 text-center text-[11px] text-muted">
             当前筛选下没有记录
           </div>
+          <div
+            v-if="filtered.length > 12"
+            class="border-t border-line px-4 py-2.5 text-center"
+          >
+            <button
+              type="button"
+              class="text-[11px] text-brand hover:underline"
+              @click="showAllAttempts = !showAllAttempts"
+            >
+              {{ showAllAttempts ? '收起记录' : `展开全部（共 ${filtered.length} 条）` }}
+            </button>
+          </div>
         </section>
 
         <div class="grid gap-4 lg:grid-cols-2">
-          <section v-if="!isTeacherAccount" class="surface overflow-hidden">
+          <section class="surface overflow-hidden">
             <header class="flex items-center justify-between border-b border-line px-4 py-3">
               <div class="flex items-center gap-2">
                 <Activity :size="13" class="text-muted" />
-                <h2 class="text-[11.5px] font-medium">最近问答</h2>
+                <h2 class="text-[11.5px] font-medium">{{ isTeacherAccount ? '最近备课问答' : '最近问答' }}</h2>
               </div>
               <span class="text-[9.5px] text-muted">{{ recentSessions.length }} 个会话</span>
             </header>
             <ul v-if="recentSessions.length" class="p-2">
-              <li
-                v-for="s in recentSessions"
-                :key="s.id"
-                class="flex items-start gap-2.5 rounded-lg px-2.5 py-2 transition-colors hover:bg-tint-soft"
-              >
-                <span class="mt-1 h-1.5 w-1.5 shrink-0 rounded-full bg-brand/70" />
-                <div class="min-w-0 flex-1">
-                  <p class="truncate text-[11px] text-subink">{{ s.title }}</p>
-                  <p class="mt-0.5 truncate text-[9.5px] text-muted">{{ s.last_run?.question }}</p>
-                </div>
-                <span class="shrink-0 font-mono text-[9px] text-muted">
-                  {{ s.last_run ? timeLabel(s.last_run.created_at) : '' }}
-                </span>
+              <li v-for="s in recentSessions" :key="s.id">
+                <RouterLink
+                  :to="{ path: '/chat', query: { session: s.id } }"
+                  class="flex items-start gap-2.5 rounded-lg px-2.5 py-2 transition-colors hover:bg-tint-soft"
+                >
+                  <span class="mt-1 h-1.5 w-1.5 shrink-0 rounded-full bg-brand/70" />
+                  <div class="min-w-0 flex-1">
+                    <p class="truncate text-[11px] text-subink">{{ s.title }}</p>
+                    <p class="mt-0.5 truncate text-[9.5px] text-muted">{{ s.last_run?.question }}</p>
+                  </div>
+                  <span class="shrink-0 font-mono text-[9px] text-muted">
+                    {{ s.last_run ? timeLabel(s.last_run.created_at) : '' }}
+                  </span>
+                </RouterLink>
               </li>
             </ul>
             <div v-else class="px-4 py-6 text-center text-[10.5px] text-muted">还没有问答记录</div>
@@ -448,11 +502,13 @@ function exportAttempts() {
             {{ authEnabled ? '已启用登录鉴权，仅展示本人记录' : '本地演示模式，未启用登录校验' }}
           </span>
           <button
-            v-if="!isTeacherAccount && attempts.length"
-            class="flex items-center gap-1 text-brand hover:underline"
+            v-if="!isTeacherAccount"
+            type="button"
+            class="flex items-center gap-1 text-brand hover:underline disabled:cursor-not-allowed disabled:text-muted disabled:no-underline"
+            :disabled="!filtered.length"
             @click="exportAttempts"
           >
-            导出最近练习记录
+            导出当前练习记录（{{ filtered.length }} 条）
             <ArrowUpRight :size="10" />
           </button>
         </div>

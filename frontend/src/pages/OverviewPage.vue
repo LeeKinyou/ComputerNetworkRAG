@@ -4,16 +4,14 @@ import {
   ArrowRight,
   BookMarked,
   BookOpen,
-  CheckCircle2,
   ClipboardList,
   Clock3,
-  Flame,
   PenLine,
   PlayCircle,
   RefreshCw,
   ShieldCheck,
   Sparkles,
-  XCircle,
+  TrendingUp,
 } from 'lucide-vue-next'
 import { RouterLink } from 'vue-router'
 import { api } from '@/api/client'
@@ -24,7 +22,6 @@ import type {
   LearningTask,
   LearningTrend,
   PendingRun,
-  PracticeAttemptRow,
   WrongBook,
 } from '@/api/client'
 import { useStudent } from '@/composables/useStudent'
@@ -38,7 +35,6 @@ const greetingName = computed(() =>
 
 const plan = ref<LearningPlan | null>(null)
 const concepts = ref<AnalyticsConcept[]>([])
-const attempts = ref<PracticeAttemptRow[]>([])
 const trend7 = ref<LearningTrend | null>(null)
 const overview = ref<AnalyticsOverview | null>(null)
 const wrongbook = ref<WrongBook | null>(null)
@@ -48,18 +44,19 @@ const pendingRuns = ref<PendingRun[]>([])
 const deciding = ref('')
 const decisionError = ref('')
 const loadError = ref('')
+let requestSeq = 0
 
 async function load() {
+  const seq = ++requestSeq
   const key = currentKey.value
   const uq = key ? `user_key=${key}` : ''
   const uqAmp = uq ? `&${uq}` : ''
   const uqMark = uq ? `?${uq}` : ''
   loadError.value = ''
 
-  const [pRes, cRes, aRes, tRes, oRes, wRes, ccRes, prRes] = await Promise.allSettled([
+  const [pRes, cRes, tRes, oRes, wRes, ccRes, prRes] = await Promise.allSettled([
     api.get<LearningPlan>(`/learning/next?limit=3${uqAmp}`),
     api.get<{ items: AnalyticsConcept[] }>(`/analytics/concepts${uqMark}`),
-    api.get<{ items: PracticeAttemptRow[] }>(`/practice/attempts?limit=10${uqAmp}`),
     api.get<LearningTrend>(`/learning/trend?days=7${uqAmp}`),
     isTeacher.value ? api.get<AnalyticsOverview>('/analytics/overview') : Promise.resolve(null),
     api.get<WrongBook>(`/practice/wrongbook${uqMark}`),
@@ -71,9 +68,10 @@ async function load() {
     ),
   ])
 
+  if (seq !== requestSeq) return
+
   plan.value = pRes.status === 'fulfilled' ? pRes.value : null
   concepts.value = cRes.status === 'fulfilled' ? cRes.value.items ?? [] : []
-  attempts.value = aRes.status === 'fulfilled' ? aRes.value.items ?? [] : []
   trend7.value = tRes.status === 'fulfilled' ? tRes.value : null
   overview.value = oRes.status === 'fulfilled' ? oRes.value : null
   wrongbook.value = wRes.status === 'fulfilled' ? wRes.value : null
@@ -153,25 +151,12 @@ const stateLabel: Record<string, string> = {
   mastered: '已掌握',
 }
 
-const rhythm = computed(() => {
-  const labels = ['日', '一', '二', '三', '四', '五', '六']
-  if (trend7.value?.items?.length) {
-    return trend7.value.items.slice(-7).map((item) => {
-      const d = new Date(`${item.date}T00:00:00`)
-      return { day: labels[d.getDay()] ?? '', value: item.attempts }
-    })
-  }
-  const DAY = 86400000
-  const today = new Date()
-  today.setHours(0, 0, 0, 0)
-  return Array.from({ length: 7 }, (_, i) => {
-    const d = new Date(today.getTime() - (6 - i) * DAY)
-    return { day: labels[d.getDay()], value: 0 }
-  })
-})
-
-const rhythmMax = computed(() => Math.max(...rhythm.value.map((item) => item.value), 1))
-const rhythmTotal = computed(() => rhythm.value.reduce((sum, item) => sum + item.value, 0))
+const rhythmTotal = computed(() =>
+  (trend7.value?.items ?? []).slice(-7).reduce((sum, item) => sum + item.attempts, 0),
+)
+const rhythmDays = computed(() =>
+  (trend7.value?.items ?? []).slice(-7).filter((item) => item.attempts > 0).length,
+)
 
 const mainPending = computed(() => pendingRuns.value[0] ?? null)
 const pendingCount = computed(() => pendingRuns.value.length)
@@ -201,8 +186,6 @@ const wrongQuestionIds = computed(() =>
     .filter(Boolean)
     .slice(0, 15),
 )
-
-const recentAttempts = computed(() => attempts.value.slice(0, 5))
 
 const hotQuestion = computed(() => overview.value?.hot_questions?.[0] ?? null)
 
@@ -388,29 +371,6 @@ function timeLabel(value: string) {
             </RouterLink>
           </div>
         </section>
-
-        <section class="surface px-5 py-4">
-          <div class="flex items-center justify-between">
-            <div class="flex items-center gap-2">
-              <Flame :size="14" class="text-muted" />
-              <h2 class="text-[12.5px] font-medium">本周节奏</h2>
-            </div>
-            <span class="text-[10.5px] text-muted">{{ rhythmTotal }} 次练习 · 近 7 天</span>
-          </div>
-          <div class="mt-4 flex items-end gap-2">
-            <div v-for="(d, i) in rhythm" :key="i" class="flex flex-1 flex-col items-center gap-1.5">
-              <span class="font-mono text-[8.5px] text-muted">{{ d.value || '' }}</span>
-              <div class="flex h-14 w-full items-end">
-                <div
-                  class="w-full rounded-[5px]"
-                  :class="d.value ? 'bg-brand/35' : 'bg-tint'"
-                  :style="{ height: Math.max((d.value / rhythmMax) * 100, d.value ? 10 : 3) + '%' }"
-                />
-              </div>
-              <span class="text-[9.5px] text-muted">{{ d.day }}</span>
-            </div>
-          </div>
-        </section>
       </div>
 
       <div class="flex flex-col gap-4">
@@ -500,28 +460,45 @@ function timeLabel(value: string) {
 
         <section class="surface overflow-hidden">
           <header class="flex items-center justify-between border-b border-line px-4 py-3">
-            <h2 class="text-[11.5px] font-medium">最近练习</h2>
-            <RouterLink to="/progress" class="text-[10px] text-muted hover:text-ink">学习报告</RouterLink>
+            <div class="flex items-center gap-1.5 text-[11.5px] text-subink">
+              <TrendingUp :size="13" />
+              学习进展速览
+            </div>
+            <span class="text-[9.5px] text-muted">近 7 天</span>
           </header>
-          <ul v-if="recentAttempts.length" class="p-2">
-            <li
-              v-for="a in recentAttempts"
-              :key="a.attempt_id"
-              class="flex items-start gap-2.5 rounded-xl px-2.5 py-2.5"
-            >
-              <component
-                :is="a.correct ? CheckCircle2 : XCircle"
-                :size="13"
-                class="mt-0.5 shrink-0"
-                :class="a.correct ? 'text-success' : 'text-warn'"
-              />
-              <div class="min-w-0 flex-1">
-                <p class="truncate text-[11.5px] text-subink">{{ a.stem }}</p>
-                <p class="mt-0.5 text-[9px] text-muted">{{ a.correct ? '答对' : '答错' }} · {{ timeLabel(a.created_at) }}</p>
+          <div class="space-y-3 p-4">
+            <div class="grid grid-cols-2 gap-2">
+              <div class="rounded-xl border border-line bg-tint-soft px-3 py-2">
+                <p class="text-[10px] text-muted">近 7 天练习</p>
+                <p class="mt-0.5 font-mono text-[16px] font-semibold text-ink">{{ rhythmTotal }} 题</p>
+                <p class="text-[9.5px] text-muted">活跃 {{ rhythmDays }} 天</p>
               </div>
-            </li>
-          </ul>
-          <div v-else class="px-4 py-6 text-center text-[10.5px] text-muted">还没有练习记录</div>
+              <div class="rounded-xl border border-line bg-tint-soft px-3 py-2">
+                <p class="text-[10px] text-muted">累计掌握度</p>
+                <p class="mt-0.5 font-mono text-[16px] font-semibold text-ink">
+                  {{ plan?.summary.accuracy ?? 0 }}%
+                </p>
+                <p class="text-[9.5px] text-muted">
+                  覆盖 {{ plan?.summary.covered ?? 0 }}/{{ plan?.summary.total ?? 0 }} 概念
+                </p>
+              </div>
+            </div>
+            <div class="flex gap-2">
+              <RouterLink
+                to="/progress"
+                class="pill-btn h-8 flex-1 justify-center border border-line bg-tint-soft text-[11px] text-subink hover:border-line-strong hover:text-ink"
+              >
+                详细学习报告
+                <ArrowRight :size="11" />
+              </RouterLink>
+              <RouterLink
+                to="/profile"
+                class="pill-btn h-8 border border-line bg-surface px-3 text-[11px] text-muted hover:border-line-strong hover:text-ink"
+              >
+                笔记与记录
+              </RouterLink>
+            </div>
+          </div>
         </section>
 
         <section v-if="isTeacher" class="surface px-4 py-4">
@@ -542,8 +519,7 @@ function timeLabel(value: string) {
         <section class="surface px-4 py-3">
           <div class="flex items-center gap-1.5 text-[10px] text-muted">
             <Sparkles :size="11" class="text-brand" />
-            覆盖 {{ plan?.summary.covered ?? 0 }}/{{ plan?.summary.total ?? 0 }} · 正确率
-            {{ plan?.summary.accuracy ?? 0 }}%
+            每日计划、完整趋势与个人笔记已分别收口到对应专页
           </div>
         </section>
       </div>
