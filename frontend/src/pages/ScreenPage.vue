@@ -23,8 +23,7 @@ import type {
   GraphDto,
   PendingRun,
 } from '@/api/client'
-import type { GraphLink, GraphNode } from '@/mock/data'
-import type { Mastery } from '@/mock/workbench'
+import type { GraphLink, GraphNode, Mastery } from '@/types/course'
 
 interface HealthInfo {
   status: string

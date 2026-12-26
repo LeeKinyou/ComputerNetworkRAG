@@ -140,6 +140,7 @@ export interface WrongBookItem {
   question_id: string
   stem: string
   type: 'single' | 'judge'
+  options?: { key: string; text: string }[]
   image_url?: string | null
   concept_id: string | null
   concept_title: string
@@ -147,7 +148,12 @@ export interface WrongBookItem {
   chapter_title: string
   wrong: number
   attempts: number
+  last_answer?: string
+  expected?: string
+  explanation?: string
+  source?: string
   last_wrong_at: string
+  solved_at?: string | null
 }
 
 export interface WrongBookGroup {
@@ -165,6 +171,7 @@ export interface WrongBook {
   concepts_affected: number
   groups: WrongBookGroup[]
   items: WrongBookItem[]
+  solved_items?: WrongBookItem[]
 }
 
 export interface LearningTask {
@@ -658,5 +665,6 @@ export interface SubmissionRow {
 
 export interface SubmissionRoster {
   assignment: { id: string; title: string; total_score: number; item_count: number }
+  missing_students?: { user_key: string; display_name: string }[]
   items: SubmissionRow[]
 }
